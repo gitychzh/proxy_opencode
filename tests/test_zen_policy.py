@@ -1,9 +1,12 @@
 """The client-facing parameter policy: what the gateway forwards, refuses, fits.
 
 Rules under test come from the opencode source tree (see ``zen/policy.py``):
-a model without published effort levels never receives a client-chosen
-thinking strength, the output budget is the one the CLI computes, and an
-oversized prompt is refused locally with the shape that starts a compaction.
+the gateway is a *transparent* relay — the client's thinking knobs and size
+are forwarded as sent (no local refusals, no invented output budget, no
+rewritten effort) unless an operator explicitly opts back in.
+
+The size guards are exercised with explicit arguments: their production
+defaults are off (2026-11-23, see ``config.Settings.zen_context_guard``).
 """
 
 from __future__ import annotations
@@ -32,14 +35,15 @@ def _body(**extra: object) -> dict[str, object]:
 # ------------------------------------------------------------ reasoning
 
 
-def test_model_without_effort_levels_drops_the_clients_choice():
-    body = _body(reasoning_effort="high")
-    applied = apply_request_policy(body, profile=BIG_PICKLE)
-    assert "reasoning_effort" not in body
-    assert applied.dropped == ("reasoning_effort",)
+def test_client_policy_is_the_default_and_forwards_every_control():
+    """The gateway is a 1:1 reverse proxy: it never rewrites thinking knobs.
 
+    Measured 2026-11-23: upstream accepts tiers the catalogue never declared
+    (``hy4-flash-free`` low/medium, ``big-pickle`` low — all 200), so a
+    gateway-side filter only ever makes the client's request different from
+    what it asked for.
+    """
 
-def test_every_thinking_control_shape_is_dropped_for_big_pickle():
     body = _body(
         reasoning_effort="low",
         thinking={"type": "enabled", "budget_tokens": 4096},
@@ -47,6 +51,39 @@ def test_every_thinking_control_shape_is_dropped_for_big_pickle():
         include_reasoning=True,
     )
     applied = apply_request_policy(body, profile=BIG_PICKLE)
+    assert body["reasoning_effort"] == "low"
+    assert body["thinking"] == {"type": "enabled", "budget_tokens": 4096}
+    assert body["reasoning"] == {"effort": "high"}
+    assert body["include_reasoning"] is True
+    assert applied.dropped == ()
+
+
+def test_client_policy_keeps_an_undeclared_level():
+    body = _body(reasoning_effort="ultra")
+    applied = apply_request_policy(body, profile=DEEPSEEK)
+    assert body["reasoning_effort"] == "ultra"
+    assert applied.dropped == ()
+
+
+def test_max_policy_drops_the_clients_choice_for_a_model_without_efforts():
+    body = _body(reasoning_effort="high")
+    applied = apply_request_policy(
+        body, profile=BIG_PICKLE, reasoning_policy="max"
+    )
+    assert "reasoning_effort" not in body
+    assert applied.dropped == ("reasoning_effort",)
+
+
+def test_max_policy_drops_every_control_shape_for_big_pickle():
+    body = _body(
+        reasoning_effort="low",
+        thinking={"type": "enabled", "budget_tokens": 4096},
+        reasoning={"effort": "high"},
+        include_reasoning=True,
+    )
+    applied = apply_request_policy(
+        body, profile=BIG_PICKLE, reasoning_policy="max"
+    )
     assert set(applied.dropped) == {
         "reasoning_effort",
         "thinking",
@@ -57,27 +94,18 @@ def test_every_thinking_control_shape_is_dropped_for_big_pickle():
         assert field not in body
 
 
-def test_model_that_publishes_efforts_keeps_a_valid_choice():
+def test_max_policy_keeps_a_declared_choice():
     body = _body(reasoning_effort="high")
-    applied = apply_request_policy(body, profile=DEEPSEEK)
+    applied = apply_request_policy(body, profile=DEEPSEEK, reasoning_policy="max")
     assert body["reasoning_effort"] == "high"
     assert applied.dropped == ()
 
 
-def test_model_that_publishes_efforts_still_drops_an_unknown_level():
+def test_max_policy_drops_a_level_the_model_never_declared():
     body = _body(reasoning_effort="ultra")
-    applied = apply_request_policy(body, profile=DEEPSEEK)
+    applied = apply_request_policy(body, profile=DEEPSEEK, reasoning_policy="max")
     assert "reasoning_effort" not in body
     assert applied.dropped == ("reasoning_effort",)
-
-
-def test_client_policy_mode_is_the_legacy_passthrough():
-    body = _body(reasoning_effort="high")
-    applied = apply_request_policy(
-        body, profile=BIG_PICKLE, reasoning_policy="client"
-    )
-    assert body["reasoning_effort"] == "high"
-    assert applied.dropped == ()
 
 
 def test_off_mode_strips_controls_even_when_the_model_publishes_efforts():
@@ -97,7 +125,7 @@ def test_unknown_policy_name_is_rejected_at_the_boundary():
 
 def test_absent_max_tokens_is_filled_with_the_cli_budget():
     body = _body()
-    applied = apply_request_policy(body, profile=BIG_PICKLE)
+    applied = apply_request_policy(body, profile=BIG_PICKLE, output_budget_mode="mirror")
     assert body["max_tokens"] == 32_000
     assert applied.max_tokens == 32_000
     assert applied.clamped is False
@@ -105,21 +133,21 @@ def test_absent_max_tokens_is_filled_with_the_cli_budget():
 
 def test_oversized_max_tokens_is_clamped_to_the_window():
     body = _body(max_tokens=200_000)
-    applied = apply_request_policy(body, profile=BIG_PICKLE)
+    applied = apply_request_policy(body, profile=BIG_PICKLE, output_budget_mode="mirror")
     assert body["max_tokens"] == 32_000
     assert applied.clamped is True
 
 
 def test_smaller_client_budget_is_left_alone():
     body = _body(max_tokens=512)
-    applied = apply_request_policy(body, profile=BIG_PICKLE)
+    applied = apply_request_policy(body, profile=BIG_PICKLE, output_budget_mode="mirror")
     assert body["max_tokens"] == 512
     assert applied.clamped is False
 
 
 def test_numeric_string_budget_is_normalised_to_int():
     body = _body(max_tokens="8000")
-    applied = apply_request_policy(body, profile=BIG_PICKLE)
+    applied = apply_request_policy(body, profile=BIG_PICKLE, output_budget_mode="mirror")
     assert body["max_tokens"] == 8_000
     assert isinstance(body["max_tokens"], int)
     assert applied.max_tokens == 8_000
@@ -128,7 +156,7 @@ def test_numeric_string_budget_is_normalised_to_int():
 
 def test_numeric_string_budget_above_budget_is_clamped():
     body = _body(max_tokens="800000")
-    applied = apply_request_policy(body, profile=BIG_PICKLE)
+    applied = apply_request_policy(body, profile=BIG_PICKLE, output_budget_mode="mirror")
     assert body["max_tokens"] == 32_000
     assert applied.clamped is True
 
@@ -136,7 +164,9 @@ def test_numeric_string_budget_above_budget_is_clamped():
 def test_uninterpretable_budget_is_replaced_with_the_budget():
     for garbage in (True, "8e3", 8000.5, ["8000"]):
         body = _body(max_tokens=garbage)
-        applied = apply_request_policy(body, profile=BIG_PICKLE)
+        applied = apply_request_policy(
+            body, profile=BIG_PICKLE, output_budget_mode="mirror"
+        )
         assert body["max_tokens"] == 32_000, garbage
         assert applied.max_tokens == 32_000
         assert applied.clamped is True, garbage
@@ -144,7 +174,7 @@ def test_uninterpretable_budget_is_replaced_with_the_budget():
 
 def test_integral_float_budget_is_normalised_to_int():
     body = _body(max_tokens=512.0)
-    applied = apply_request_policy(body, profile=BIG_PICKLE)
+    applied = apply_request_policy(body, profile=BIG_PICKLE, output_budget_mode="mirror")
     assert body["max_tokens"] == 512
     assert isinstance(body["max_tokens"], int)
     assert applied.clamped is False
@@ -152,7 +182,7 @@ def test_integral_float_budget_is_normalised_to_int():
 
 def test_max_completion_tokens_is_the_field_that_gets_fitted():
     body = _body(max_completion_tokens=999_999)
-    apply_request_policy(body, profile=BIG_PICKLE)
+    apply_request_policy(body, profile=BIG_PICKLE, output_budget_mode="mirror")
     assert body["max_completion_tokens"] == 32_000
     assert "max_tokens" not in body
 
@@ -161,6 +191,13 @@ def test_clamp_mode_never_adds_a_budget_the_client_did_not_ask_for():
     body = _body()
     apply_request_policy(body, profile=BIG_PICKLE, output_budget_mode="clamp")
     assert "max_tokens" not in body
+
+
+def test_off_mode_is_the_default():
+    body = _body(max_tokens=200_000)
+    applied = apply_request_policy(body, profile=BIG_PICKLE)
+    assert body["max_tokens"] == 200_000
+    assert applied.max_tokens is None
 
 
 def test_off_mode_leaves_the_field_untouched():
@@ -178,39 +215,36 @@ def test_prompt_past_the_input_window_is_refused_locally():
     iceman = profile("iceman-free")
     body = _body(messages=[{"role": "user", "content": "x" * 1_200_000}])
     with pytest.raises(ContextOverflow) as excinfo:
-        apply_request_policy(body, profile=iceman)
+        apply_request_policy(body, profile=iceman, context_guard=True)
     err = excinfo.value
     assert err.input_limit == 262_144
     assert err.estimated_tokens > 262_144
     assert "262144" in str(err)
 
 
-def test_free_tier_character_gate_refuses_far_below_the_token_window():
-    # Live 2026-11-17/18: these four ids answer 400 above
-    # round(chars * 0.33966) > 32000 while advertising a 200k token window —
-    # the gate admits 8.5x less than the window, so the character ceiling has
-    # to be enforced first or every oversized prompt burns an upstream call.
-    assert BIG_PICKLE is not None and BIG_PICKLE.limits.prompt_chars > 0
-    body = _body(messages=[{"role": "user", "content": "x" * 120_000}])
-    with pytest.raises(ContextOverflow) as excinfo:
-        apply_request_policy(body, profile=BIG_PICKLE)
-    err = excinfo.value
-    assert err.input_limit == 32_000
-    assert err.estimated_tokens == round(120_000 * 0.33966)
-    assert err.context_limit == 262_139
-    # the compaction ceiling still speaks the client's own currency
-    assert err.compaction_ceiling == BIG_PICKLE.ceiling()
+def test_the_character_gate_is_retired_from_every_profile():
+    # 2026-11-23: the 94,200-char cap was an extrapolation, not a vendor limit
+    # — upstream accepted 1,200,000 chars with the guard off. No production
+    # profile may carry it again, or the gateway starts refusing valid traffic.
+    from proxy_opencode.model_profile import profiles
+
+    for model_id, prof in profiles().items():
+        assert prof.limits.prompt_chars == 0, model_id
 
 
-def test_prompt_under_the_character_gate_is_forwarded():
-    body = _body(messages=[{"role": "user", "content": "x" * 90_000}])
+def test_a_large_prompt_is_forwarded_by_default():
+    # The failure users hit: a 241,531-char agent request (82k "tokens" by the
+    # old estimate) is refused before the upstream ever sees it. Defaults must
+    # forward it untouched.
+    body = _body(messages=[{"role": "user", "content": "x" * 241_531}])
     applied = apply_request_policy(body, profile=DEEPSEEK)
-    assert applied.estimated_input == round(90_000 / 4)
+    assert applied.estimated_input == round(241_531 / 4)
 
 
 def test_guard_measures_the_composed_body_including_injected_tools():
-    # The estimate must cover tools too: the free tier injects its own set, so
-    # a body that fits on messages alone can still overflow once composed.
+    # With the guard explicitly on, the estimate must cover tools too: the
+    # free tier injects its own set, so a body that fits on messages alone can
+    # still trip the token window once composed.
     tools = [
         {
             "type": "function",
@@ -220,12 +254,12 @@ def test_guard_measures_the_composed_body_including_injected_tools():
     body = _body(messages=[{"role": "user", "content": "x" * 600_000}])
     body["tools"] = tools
     with pytest.raises(ContextOverflow):
-        apply_request_policy(body, profile=BIG_PICKLE)
+        apply_request_policy(body, profile=BIG_PICKLE, context_guard=True)
 
 
-def test_guard_can_be_disabled():
+def test_guard_is_off_by_default():
     body = _body(messages=[{"role": "user", "content": "x" * 700_000}])
-    applied = apply_request_policy(body, profile=BIG_PICKLE, context_guard=False)
+    applied = apply_request_policy(body, profile=BIG_PICKLE)
     assert applied.estimated_input > 160_000
 
 
@@ -236,17 +270,21 @@ def test_input_limit_override_moves_the_token_boundary():
     iceman = profile("iceman-free")
     body = _body(messages=[{"role": "user", "content": "x" * 1_200_000}])
     with pytest.raises(ContextOverflow) as excinfo:
-        apply_request_policy(body, profile=iceman, input_limit_override=250_000)
+        apply_request_policy(
+            body, profile=iceman, context_guard=True, input_limit_override=250_000
+        )
     assert excinfo.value.input_limit == 250_000
 
 
-def test_character_gate_survives_an_input_limit_override():
-    # Raising the token window must not re-open traffic the vendor rejects by
-    # character count: the gate is not a tuning knob.
+def test_the_retired_character_gate_is_not_reachable_through_any_knob():
+    # 2026-11-23: 1,200,000 characters were accepted upstream (150,039 prompt
+    # tokens), so no combination of settings may refuse a prompt by character
+    # count. Profiles carry no prompt_chars, which is what makes this true.
     body = _body(messages=[{"role": "user", "content": "x" * 120_000}])
-    with pytest.raises(ContextOverflow) as excinfo:
-        apply_request_policy(body, profile=BIG_PICKLE, input_limit_override=500_000)
-    assert excinfo.value.input_limit == 32_000
+    applied = apply_request_policy(
+        body, profile=BIG_PICKLE, context_guard=True, input_limit_override=500_000
+    )
+    assert applied.estimated_input == round(120_000 / 4)
 
 
 def test_unknown_model_gets_no_invented_limits():
@@ -306,36 +344,18 @@ def test_context_overflow_answers_with_the_openai_context_code():
     assert json.dumps(error)  # JSON-serialisable, no exception objects leaked
 
 
-def test_gated_overflow_states_the_character_budget_not_the_window():
-    # 2026-11-18 (dsh): the vendor sentence alone says "compacts below 170000
-    # tokens", which is unreachable on the free tier — the client compacted 16
-    # times and never got under the gate. The local verdict must therefore
-    # carry the reachable ceiling and the exact character debt.
-    tool = {
-        "type": "function",
-        "function": {
-            "name": "read_file",
-            "description": "d" * 900,
-            "parameters": {"type": "object", "properties": {}},
-        },
-    }
-    body = _body(
-        messages=[{"role": "user", "content": "x" * 120_000}], tools=[tool]
+def test_overflow_message_carries_the_codes_a_client_parses():
+    # The character-gate variant of this message is gone (no profile measures a
+    # character cap any more). What must survive is the OpenAI shape the client
+    # turns into a compaction: code + the window/limit numbers.
+    err = ContextOverflow(
+        model="deepseek-v4.1-flash-free",
+        estimated_tokens=250_000,
+        input_limit=200_000,
+        context_limit=200_000,
+        compaction_ceiling=170_000,
     )
-    with pytest.raises(ContextOverflow) as excinfo:
-        apply_request_policy(body, profile=DEEPSEEK)
-    err = excinfo.value
     text = str(err)
-    # upstream prefix preserved verbatim (code/parse parity)
     assert text.startswith("This model's maximum context length is 200000 tokens ")
-    # but the advertised ceiling is replaced by the reachable one
-    assert "compacts below 20000 tokens" not in text
-    assert "compacts below 32000 tokens" in text
-    assert "170000" not in text
-    # and the real accounting is spelled out
-    assert err.gate_chars == 94_200
-    assert err.prompt_chars > 120_000
-    assert err.tool_chars > 900  # description + schema, not the message text
-    assert f"{err.prompt_chars - err.tool_chars} in messages" in text
-    assert f"Trim at least {err.prompt_chars - err.gate_chars} characters" in text
-    assert "tool definitions count toward the cap" in text
+    assert "compacts below 170000 tokens" in text
+    assert "[proxy_opencode]" not in text

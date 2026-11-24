@@ -172,6 +172,23 @@ cd egress-agent && pytest tests/ -q && ruff check egress_agent tests && mypy egr
 
 ## 开发规范
 
+- **⚠️ 2026-11-23：上一条的「32000 prompt tokens / 94.2K 字符门」已作废，网关
+  不再据此拒绝任何请求。** 反证来自厂商自带 opencode 客户端（不经过本网关）：
+  内置 `opencode` provider 跑 `deepseek-v4.1-flash-free` 的会话把上下文跑到
+  **169,767 prompt tokens**（~90 轮全 200），随后在 ~170K（200K × 85%）自动压缩。
+  `ZEN_CONTEXT_GUARD` 默认 0、`ZEN_OUTPUT_BUDGET` 默认 off，profile 的
+  `limits.prompt_chars` 全为 0。**限额（窗口/压缩点/最大输入/输出预算）由 agent
+  负责，网关只透传。** 详见 `docs/MODEL_PROFILE.md` §4.1。
+- **同一原则适用于思考档位**：`ZEN_REASONING_POLICY` 默认 `client`，客户端发什么
+  就转发什么。实测上游不校验档位是否在目录声明内（`hy4-flash-free` 的
+  low/medium、`big-pickle` 的 low 全 200），网关替客户端丢弃字段就是私自改参数。
+  两侧目录的窗口参数也必须照原样：免费层既有 200K（`deepseek-v4.1-flash-free`）
+  也有 1M（`hy4-flash-free` / `longcat-2.5-free` / `minimax` / `beam-free`），
+  不得用单一数字一刀切。
+- **排障红线（新增）**：往上游做大 prompt 边界实验时，只认响应 `model` 为不带
+  `-free` 的裸 id **且** `metadata.adapter=zen-direct` 的结果；兜底链 `proxy_ms`
+  的 200 与 Zen 接受度无关（2026-11-23 踩过，差点据此得出错误结论）。
+
 - **最小改动**：新增协议 → `formats/` 转换器 + `routes/` 薄路由；新增上游模式 →
   `upstreams/` 的 `UpstreamAdapter` 实现并在 `build_adapter` 注册。
 - **保持一致**：改动需与周边结构、命名、风格一致；不造轮子（优先既有组件）。

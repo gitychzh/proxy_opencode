@@ -5,13 +5,15 @@ carry the same *kind* of parameters the CLI would send — no more (a knob the
 CLI never exposes must not be forwarded as if it worked) and no less (the
 output budget and the context ceiling the CLI computes must exist here too).
 
-Three rules, each traceable to the source tree:
+Rules, each traceable to the source tree:
 
-* **reasoning controls** — a model publishes ``capabilities.reasoning.effort``
-  only when the user may choose a strength. ``big-pickle`` publishes none
-  (models.dev snapshot, 2026-10-27), so the CLI renders no selector and sends
-  no control: the model reasons at its built-in maximum. Forwarding a client's
-  ``reasoning_effort`` would fake a control that does not exist.
+* **reasoning controls** — by default the gateway forwards thinking knobs
+  **as the client sent them** (this is a 1:1 reverse proxy). An optional
+  ``max`` mode used to drop them for models whose catalogue entry publishes
+  no effort levels; measured 2026-11-23 the upstream accepts undeclared tiers
+  anyway (``hy4-flash-free`` low/medium, ``big-pickle`` low — all 200), so
+  filtering only made the request differ from what the agent asked for.
+  ``max``/``off`` remain for diagnostics.
 * **output budget** — ``session/model-request.ts`` ``outputLimit``: the smaller
   of the catalogue output limit and the room left in the context window.
 * **context ceiling** — ``session/compaction.ts`` ``calculateCeiling``: the
@@ -70,16 +72,26 @@ def apply_request_policy(
     body: dict[str, Any],
     *,
     profile: ModelProfile | None,
-    reasoning_policy: str = "max",
-    context_guard: bool = True,
+    reasoning_policy: str = "client",
+    context_guard: bool = False,
     input_limit_override: int = 0,
-    output_budget_mode: str = "mirror",
+    output_budget_mode: str = "off",
 ) -> Applied:
     """Rewrite one composed upstream body in place; return what changed.
 
     ``profile is None`` (an upstream id we have no published parameters for)
     means no enforcement at all: inventing limits for an unknown model is how
     a gateway starts refusing valid traffic.
+
+    Defaults are **permissive** (``context_guard=False``, ``output_budget_mode=
+    "off"``): the gateway forwards what the client sent. Size/cost policy is
+    the client's job (see the deployment note in ``config.Settings``); this
+    function only enforces them when an operator explicitly switches them on.
+
+    Both guards below were derived from *measured* upstream behaviour, and the
+    character gate's constant was a bad extrapolation — see the note on
+    ``GATE_PROMPT_CHARS`` in ``model_profile``. They stay available for
+    diagnostics (``scripts/probe_model_context.py``) but are off in production.
     """
 
     if reasoning_policy not in REASONING_POLICIES:
