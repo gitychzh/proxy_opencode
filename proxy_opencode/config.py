@@ -142,32 +142,51 @@ class Settings:
     # disagree with the client it stands in for, so they are env-overridable
     # only for experiments.
     #
-    # Context guard: refuse a prompt larger than the model's advertised input
-    # limit BEFORE the upstream call, with the OpenAI `context_length_exceeded`
-    # shape — the verdict opencode turns into a compaction (session/compaction
-    # .ts, reason "overflow"). Refusing locally costs no free-tier quota and
-    # saves a 300s round trip that can only fail.
-    zen_context_guard: bool = True
-    # Override the profile's input limit (0 = use the profile: big-pickle
-    # 160000 of a 200000 window, compacting at 136000).
+    # Context guard (OFF by default). The gateway must be a transparent proxy:
+    # a prompt the upstream would accept must never be refused here. Size and
+    # cost limits (max context, auto-compaction, max input) belong to the
+    # *agent* — opencode computes its own compaction ceiling from the limits it
+    # publishes per model — not to the relay.
+    #
+    # The two numbers this used to enforce were both wrong in practice:
+    #   * the 94,200-character "free tier gate" was extrapolated as
+    #     ``round(chars * 0.33966) <= 32000`` from one bisection on dense
+    #     content; on ordinary text it massively overestimates tokens. Live
+    #     2026-11-23: a 1,200,000-character prompt (the same shape that used to
+    #     be refused with "about 82038 prompt tokens") returned 200 upstream
+    #     with the guard off — 4.4x the character budget, accepted.
+    #   * the token window cap refused a 120,235-byte body in 0.7s that the
+    #     upstream then accepted in 12s (17,760 prompt tokens).
+    # Setting this to 1 re-enables local refusals with the vendor's own
+    # ``context_length_exceeded`` shape (used by probe scripts).
+    zen_context_guard: bool = False
+    # Override the profile's input limit when the guard is on (0 = profile).
     zen_context_input: int = 0
     # Thinking-strength handling. big-pickle publishes NO effort levels
     # (models.dev snapshot: capabilities.reasoning = {supported: true}), so the
     # CLI shows no selector and sends no control — the model reasons at its
     # built-in maximum.
-    #   "max"    (default) — drop client thinking controls for models that
+    #   "client" (default) — forward exactly what the client asked. The agent
+    #                        owns its thinking settings; a gateway that rewrites
+    #                        them is not a 1:1 reverse proxy. Live 2026-11-23:
+    #                        undeclared tiers are accepted upstream anyway
+    #                        (hy4 low/medium, big-pickle low — all 200).
+    #   "max"              — drop client thinking controls for models that
     #                        publish no efforts; keep a valid `reasoning_effort`
     #                        for models that do; never send a lower strength.
-    #   "client"           — legacy passthrough (whatever the client asked).
+    #                        Kept for diagnostics; off in production.
     #   "off"              — always strip thinking controls.
-    zen_reasoning_policy: str = "max"
-    # max_tokens handling, mirroring session/model-request.ts `outputLimit`.
-    #   "mirror" (default) — write the computed budget when the client sent
+    zen_reasoning_policy: str = "client"
+    # max_tokens handling.
+    #   "off"    (default) — leave the client's field untouched. The gateway
+    #                        does not invent an output budget the agent never
+    #                        asked for; opencode's `outputLimit` is the agent's
+    #                        own concern.
+    #   "mirror"           — write the computed budget when the client sent
     #                        none, clamp when it asked for more room than the
     #                        window leaves.
     #   "clamp"            — only ever lower a client-supplied value.
-    #   "off"              — leave the client's field untouched.
-    zen_output_budget: str = "mirror"
+    zen_output_budget: str = "off"
     # Debug: dump every raw client request body to this directory (one JSON
     # file per request, oldest pruned beyond 200 files). Empty -> disabled.
     # Bodies are dumped BEFORE whitelist filtering, so client-side prompt
@@ -315,6 +334,14 @@ class Settings:
     #   ZEN_ROTATE_ON_HARD_429=false
     zen_rotate_on_hard_429: bool = False
     zen_egress_expect_prefix: dict[str, str] = field(default_factory=dict)
+    # Fate-sharing overrides for buckets whose agent URL does not reveal the
+    # physical host. Default is derived from the URL HOST (port ignored), which
+    # is what production needs: `100.109.109.108:10001` and `:10002` are two
+    # uplinks of ONE Windows box, so rebooting either ONT drops both.
+    #   ZEN_EGRESS_DEVICES="owin10-mobile=win10,owin10-telecom=win10"
+    # Only set this when several agents are fronted by one address but live on
+    # different machines — the derived value would then wrongly couple them.
+    zen_egress_devices: dict[str, str] = field(default_factory=dict)
     # Shared secret for the agents' /healthz + /rotate endpoints (basic auth).
     zen_egress_secret: str = ""
     zen_egress_probe_interval_s: int = 30
@@ -676,7 +703,7 @@ def load_settings() -> Settings:
             f"got {zen_tools_mode!r}"
         )
     zen_reasoning_policy = (
-        os.environ.get("ZEN_REASONING_POLICY", "max").strip().lower()
+        os.environ.get("ZEN_REASONING_POLICY", "client").strip().lower()
     )
     if zen_reasoning_policy not in ("max", "client", "off"):
         raise ValueError(
@@ -684,7 +711,7 @@ def load_settings() -> Settings:
             f"got {zen_reasoning_policy!r}"
         )
     zen_output_budget = (
-        os.environ.get("ZEN_OUTPUT_BUDGET", "mirror").strip().lower()
+        os.environ.get("ZEN_OUTPUT_BUDGET", "off").strip().lower()
     )
     if zen_output_budget not in ("mirror", "clamp", "off"):
         raise ValueError(
@@ -726,7 +753,7 @@ def load_settings() -> Settings:
         ).rstrip("/"),
         zen_marker_mode=zen_marker_mode,
         zen_tools_mode=zen_tools_mode,
-        zen_context_guard=_env_bool("ZEN_CONTEXT_GUARD", True),
+        zen_context_guard=_env_bool("ZEN_CONTEXT_GUARD", False),
         zen_context_input=int(os.environ.get("ZEN_CONTEXT_INPUT", "0") or 0),
         zen_reasoning_policy=zen_reasoning_policy,
         zen_output_budget=zen_output_budget,
@@ -767,6 +794,7 @@ def load_settings() -> Settings:
         zen_egress_expect_prefix=_parse_kv(
             os.environ.get("ZEN_EGRESS_EXPECT_PREFIX", "")
         ),
+        zen_egress_devices=_parse_kv(os.environ.get("ZEN_EGRESS_DEVICES", "")),
         zen_egress_secret=os.environ.get("ZEN_EGRESS_SECRET", "").strip(),
         zen_egress_probe_interval_s=int(
             os.environ.get("ZEN_EGRESS_PROBE_INTERVAL_S", "30")
