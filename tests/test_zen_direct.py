@@ -1968,9 +1968,9 @@ async def test_hard_retry_after_leaves_no_hint_in_the_relay() -> None:
     """A single account's Retry-After must not pin the backup for hours.
 
     0.8.23: the relay hint is gone entirely — a hard Retry-After feeds only
-    the bucket's own cordon (capped by ZEN_QUOTA_CORDON_MAX_S), and the
-    failover hold stays flat. With the sibling walk enabled the walk itself
-    is bounded (min(size, 3) attempts).
+    the bucket's own verdict (``ZEN_EGRESS_CORDON_S`` bench + rotation), and
+    the failover hold stays flat. With the sibling walk enabled the walk
+    itself is bounded (min(size, 3) attempts).
     """
 
     class _SizedPool(_StubPool):

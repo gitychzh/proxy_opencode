@@ -35,6 +35,13 @@ _DROP_RESPONSE = _HOP_BY_HOP | {"content-length"}
 
 # A 429 whose Retry-After sits past the throttle boundary is the daily-quota
 # verdict (see egress/models.py): the primary will keep failing for hours.
+#
+# NOTE this is NOT the pool's rotation rule. The pool asks "does this header
+# name the next 08:00 reset?" (is_window_reset_429) and acts on the bucket.
+# The edge asks a different question — "would relaying this 429 to the client
+# be worse than serving the paid backup?" — and a coarse hours-scale horizon
+# is the right answer there: a short throttle is the client's to retry, and
+# the gateway has already walked its own buckets by the time the edge sees it.
 HARD_QUOTA_RETRY_AFTER_S = 3600.0
 
 _QUOTA_CODES = frozenset({"free_quota_exhausted", "insufficient_quota"})

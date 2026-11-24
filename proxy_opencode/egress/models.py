@@ -21,35 +21,12 @@ _WINDOW_TZ = timezone(timedelta(hours=8))
 # counters must agree with the pool on "one window down to the second").
 window_tz = _WINDOW_TZ
 
-# A 429 whose Retry-After exceeds an hour is the upstream's per-IP daily
-# allowance verdict; anything shorter is a burst throttle that clears on its
-# own. Defined here (not in counters) because the pool needs it to pick the
-# cordon lifetime; counters imports it for the rotation trigger so the two
-# layers cannot drift apart.
-HARD_QUOTA_RETRY_AFTER_S = 3600.0
-
-# Shared-pool burst throttle (2026-11-17). The upstream's free tier throttles
-# a rolling window per network segment, and that throttle answers with the
-# SAME shape as a burned daily allowance: 429 + Retry-After pointing at UTC0.
-# Measured 2026-11-17 14:01-15:49 UTC: three buckets on three different
-# carriers 429'd within 1-3 seconds of each other, and `owin10-telecom`
-# answered 200 again EIGHT SECONDS after being cordoned "daily quota
-# exhausted" — a real daily verdict cannot heal that fast. Treating the burst
-# as a daily verdict benched every bucket for ZEN_QUOTA_CORDON_MAX_S (600s),
-# so a 3-second upstream hiccup became a 10-minute pool-wide outage whose
-# synthesis surfaces to clients as "free usage limit reached".
-#
-# Discriminator: independent per-IP exhaustion cannot happen to several
-# buckets in the same few seconds, so >= 2 distinct buckets hard-429ing
-# inside QUOTA_BURST_WINDOW_S is a shared-pool burst. Such a verdict costs a
-# silence of QUOTA_BURST_CORDON_S (CLI-like re-test rate — 0.8.18: rapid
-# re-hammering keeps a throttled IP pinned at 429, a single slow probe does
-# not), NOT the daily bench. A bucket that keeps bursting is escalated back
-# to the daily verdict after QUOTA_BURST_ESCALATE_AFTER consecutive burst
-# verdicts, so a genuine exhaustion still ends up silent.
-QUOTA_BURST_WINDOW_S = 10.0
-QUOTA_BURST_CORDON_S = 45.0
-QUOTA_BURST_ESCALATE_AFTER = 2
+# How far a 429's Retry-After may miss the next 08:00 Asia/Shanghai reset and
+# still count as "this address is really out of allowance". Measured across
+# 199 production 429s on 2026-11-23..25: every one that carried a usable
+# Retry-After landed at 08:00-08:58 CST on the next reset day, and the two
+# that carried none were momentary. One hour of slack covers the spread.
+WINDOW_RESET_TOLERANCE_S = 3600.0
 
 
 def _device_of(agent_url: str) -> str:
@@ -161,11 +138,6 @@ class EgressState:
     last_error_at: float = 0.0
     cordoned_until: float = 0.0
     cordon_reason: str = ""
-    # Consecutive shared-pool burst verdicts (see QUOTA_BURST_* above). Reset
-    # by any 200. Drives the escalation back to the daily bench so a bucket
-    # whose allowance is genuinely gone stops being re-tested every 45s.
-    # Accounting only — deliberately absent from snapshot().
-    burst_verdicts: int = 0
     # Short demotion after a transport-class failure. Owner decision
     # 2026-10-29: a bucket that fails once must NOT leave rotation — the
     # backup chain answers that single request and the very next request
@@ -186,18 +158,14 @@ class EgressState:
     rotating: bool = False
     egress_ip: str | None = None
     egress_ip_at: str | None = None
-    # Completed requests served on the CURRENT egress address, and the
-    # monotonic time that address was first observed. Together they answer
-    # the attribution question the 429 rule needs: "could OUR traffic have
-    # burned this address's daily allowance?" A brand-new address with zero
-    # completed calls cannot have — the allowance is metered per IP per UTC
-    # day, and this IP has served nothing all day. Measured 2026-11-24
-    # 08:06:20-08:06:42: cc9 rotated onto 112.83.208.252, hard-429'd 22s
-    # later on its FIRST request, and was benched "daily quota exhausted"
-    # and rebooted again — one of three buckets that went down together and
-    # pushed every request onto the backup chain for ~3 minutes.
+    # Completed requests served on the CURRENT egress address. Observation only:
+    # it lets the ledger say how much traffic an address took before the
+    # upstream answered 429 (measured 2026-11-24: a bucket rotated onto a
+    # fresh address, hit 429 on its FIRST request 22s later, and earlier
+    # logic read that as a spent daily allowance — a per-address allowance
+    # cannot be spent by an address that served nothing, which is why the
+    # rule no longer tries to infer exhaustion from this counter at all).
     served_on_ip: int = 0
-    egress_ip_changed_at: float = 0.0
     # Pure observation bookkeeping (0.8.26): signature of the last
     # (previous, current) egress-IP pair the probe recorded, and the
     # monotonic time it was recorded. ``EgressPool._probe_one`` uses the
@@ -222,34 +190,6 @@ class EgressState:
 
     def cordoned(self, now: float) -> bool:
         return self.cordoned_until > now
-
-    def fresh_address(self) -> bool:
-        """True while a KNOWN address has served nothing since it was issued.
-
-        Used by the hard-429 attribution rule: a per-IP daily allowance
-        cannot be spent by an address that has completed zero calls. See
-        ``served_on_ip`` for the 2026-11-24 measurement that made this
-        necessary.
-
-        Deliberately conservative — all three must hold:
-
-        * the address is known (``egress_ip``), because "we never learned
-          which IP this is" is not evidence that it is new;
-        * ``egress_ip_changed_at`` is set, i.e. the pool WITNESSED this
-          address being issued (a rotation landed, or the probe saw the
-          address change) rather than adopting it at process start;
-        * no call has completed on it yet.
-
-        When any of those is missing the bucket falls back to the ordinary
-        daily-quota reading, which is the behaviour every earlier version
-        had — the rule only ever removes a reboot, never adds one.
-        """
-
-        return (
-            bool(self.egress_ip)
-            and self.egress_ip_changed_at > 0.0
-            and self.served_on_ip == 0
-        )
 
     def cooling_down(self, now: float) -> bool:
         """True while this bucket is demoted (still usable, picked last)."""
@@ -350,14 +290,42 @@ def seconds_to_window_reset() -> float:
     return max(0.0, next_window_reset() - time.time())
 
 
+def is_window_reset_429(
+    retry_after_s: float | None, *, now: datetime | None = None
+) -> bool:
+    """True only for a 429 that names the next 08:00 quota reset.
+
+    Owner rule, 2026-11-25 — the single condition that may re-dial an ONT:
+
+      * a 429 with **no** timestamp is a momentary throttle. Retrying the
+        same address a second later works, so it must never trigger a
+        rotation;
+      * a 429 whose ``Retry-After`` lands on the next 08:00 Asia/Shanghai
+        window reset is the real "this address has no allowance left"
+        answer, and only that one is cured by a new IP.
+
+    The timestamp is the ``Retry-After`` response header (the body is a
+    fixed ``FreeUsageLimitError`` sentence with no time in it). Measured
+    across 199 production 429s on 2026-11-23..25: every one carrying a
+    usable header pointed at 08:00-08:58 CST, and the two headerless ones
+    were momentary.
+
+    Callers pass the header value already parsed into seconds; ``None``
+    (header absent or unparseable) is instantaneous by definition.
+    """
+
+    if retry_after_s is None:
+        return False
+    target = (now or datetime.now(_WINDOW_TZ)).timestamp() + float(retry_after_s)
+    return abs(target - next_window_reset(now)) <= WINDOW_RESET_TOLERANCE_S
+
+
 __all__ = [
-    "HARD_QUOTA_RETRY_AFTER_S",
-    "QUOTA_BURST_CORDON_S",
-    "QUOTA_BURST_ESCALATE_AFTER",
-    "QUOTA_BURST_WINDOW_S",
+    "WINDOW_RESET_TOLERANCE_S",
     "EgressSpec",
     "EgressState",
     "Lease",
+    "is_window_reset_429",
     "next_window_reset",
     "prefix_parts",
     "seconds_to_window_reset",

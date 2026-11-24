@@ -326,13 +326,6 @@ class Settings:
     # fourth interactive turn into a 60s stall.
     #   ZEN_EGRESS_LAST_RESORT="esp32-bucket"
     zen_egress_last_resort: frozenset[str] = frozenset()
-    # Reboot an ONT/MiFi when an upstream 429 classifies as "daily quota"
-    # (Retry-After > 1h). DEFAULT OFF: measured 2026-10-29, the free tier's
-    # allowance is ACCOUNT-scoped, so a new IP inherits the same exhausted
-    # allowance — rotation rebooted every ONT for nothing and dropped each
-    # LAN's uplink (and its tunnel) for ~65s per attempt.
-    #   ZEN_ROTATE_ON_HARD_429=false
-    zen_rotate_on_hard_429: bool = False
     zen_egress_expect_prefix: dict[str, str] = field(default_factory=dict)
     # Fate-sharing overrides for buckets whose agent URL does not reveal the
     # physical host. Default is derived from the URL HOST (port ignored), which
@@ -395,56 +388,28 @@ class Settings:
     # shape; an idle expiry frees the bucket slot for a new session.
     #   ZEN_EGRESS_AFFINITY_TTL_S=600
     zen_egress_affinity_ttl_s: float = 600.0
-    # Ceiling on a hard-429 cordon. A 429 carrying "Retry-After > 1h" is read
-    # as a burned per-IP daily allowance and used to bench the bucket until
-    # the upstream window reset (up to ~12h). That is too long: the verdict's
-    # Retry-After merely names the window end, while the real condition often
-    # clears in minutes. Measured 2026-10-29 20:50 CST — `owin10-mobile` was
-    # cordoned at 12:34 UTC on the same IP and answered 200 again at 12:47,
-    # i.e. an 11-hour bench for a 12-minute outage; with the backup chain out
-    # of balance every request in between became a hard 503. Capping the
-    # bench makes an expired verdict get re-tested, and one 200 lifts it
-    # (a 429 costs no quota, so the retry is free). 0 = old behaviour.
-    #
-    # 600, not 1800: on the evening of 2026-10-29 the whole pool hit a
-    # short-window throttle at once and an 1800s cap stretched that ~12-minute
-    # outage into 30 minutes of 503s. Since a re-test is free, the tighter cap
-    # only costs extra probes. This default must stay in step with
-    # ``EgressPool(quota_cordon_max_s=...)`` and ``deploy/ecs/env.example`` —
-    # they had drifted (config 1800 / pool 600 / docs 600), so any deployment
-    # that never set the variable silently ran the value the docs had already
-    # retired.
-    #   ZEN_QUOTA_CORDON_MAX_S=600
-    zen_quota_cordon_max_s: float = 600.0
-    # Shared-pool burst discriminator (2026-11-17). The free tier throttles a
-    # rolling window per network segment and answers that throttle with the
-    # daily-quota shape (429 + Retry-After -> UTC0). >= 2 distinct buckets
-    # hard-429ing inside this window is that shared burst, not independent
-    # per-IP exhaustion, and is silenced for the short window only.
-    #   ZEN_QUOTA_BURST_WINDOW_S=10
-    #   ZEN_QUOTA_BURST_CORDON_S=45
-    zen_quota_burst_window_s: float = 10.0
-    zen_quota_burst_cordon_s: float = 45.0
-    # Floor between two hard-429 rotations of the SAME bucket. A 429 is
-    # ambiguous (transport gate / stale-prompt body gate / session reuse /
-    # real per-IP quota all ship the same FreeUsageLimitError), and only the
-    # last one is fixed by a new IP. 2026-10-25: treating every 429 as quota
-    # produced 32/20/13 ONT reboots in one day, which tore down the agent
-    # tunnels without ever fixing the 429. Zero disables the floor.
-    zen_egress_rotate_min_interval_s: float = 1800.0
-    # P5 IP rotation: per-bucket daily request threshold. Only listed
-    # buckets rotate (those whose agent has an ONT configured); empty =
-    # the whole rotation feature is off.
+    # P5 IP rotation: the buckets that HAVE a device-side ONT to re-dial. Their
+    # numbers (requests per 08:00 window) are informational only — the ledger
+    # logs one line when a bucket crosses its budget, and nothing rotates
+    # (owner decision 2026-11-25: the only rotation trigger is a 429 whose
+    # Retry-After names the next 08:00 reset). Empty = the whole rotation
+    # feature is off.
     #   ZEN_EGRESS_ROTATION="owin10-telecom=500,owin10-mobile=500,cc9=500"
     zen_egress_rotation: dict[str, int] = field(default_factory=dict)
-    # Per-bucket daily token budget — the PRIMARY rotation trigger. The
-    # upstream meters prompt+completion tokens rather than calls (measured
-    # 2026-10-28: 166 requests == ~10.3M prompt tokens == one exhausted
-    # IP), so a request-count threshold can only fire after the damage.
-    # This one fires *before* the allowance is gone. Values are prompt
-    # tokens per bucket per 08:00-window, e.g. 8M against a ~10M allowance.
+    # Per-bucket estimated-prompt-token budget per window. Informational for
+    # the same reason: our estimate is not the upstream's meter, so it never
+    # gates a rotation.
     #   ZEN_EGRESS_TOKEN_ROTATION="owin10-mobile=8000000,cc9=8000000"
     zen_egress_token_rotation: dict[str, int] = field(default_factory=dict)
+    # Floor between two SUCCESSFUL re-dials of the same bucket (seconds).
+    # A fresh address can 429 within seconds (measured 7s, 2026-11-24), so
+    # this is what keeps "a timestamped 429 rotates" from rebooting an ONT
+    # continuously. Pool exhaustion bypasses it. 0 disables the floor.
+    #   ZEN_EGRESS_ROTATE_MIN_INTERVAL_S=1800
+    zen_egress_rotate_min_interval_s: float = 1800.0
+    # Cooldown before a FAILED rotation is retried (timer-driven, seconds).
+    #   ZEN_EGRESS_ROTATE_RETRY_COOLDOWN_S=900
+    zen_egress_rotate_retry_cooldown_s: float = 900.0
     # Counters/rotation JSON snapshot for restart survival (container has
     # a /data volume for exactly this); empty = in-memory only.
     #   ZEN_EGRESS_COUNTS_PATH="/data/egress_counts.json"
@@ -790,7 +755,6 @@ def load_settings() -> Settings:
         zen_egress_last_resort=frozenset(
             _csv(os.environ.get("ZEN_EGRESS_LAST_RESORT", ""))
         ),
-        zen_rotate_on_hard_429=_env_bool("ZEN_ROTATE_ON_HARD_429", False),
         zen_egress_expect_prefix=_parse_kv(
             os.environ.get("ZEN_EGRESS_EXPECT_PREFIX", "")
         ),
@@ -816,19 +780,13 @@ def load_settings() -> Settings:
         zen_egress_affinity_ttl_s=float(
             os.environ.get("ZEN_EGRESS_AFFINITY_TTL_S", "600")
         ),
-        zen_quota_cordon_max_s=float(
-            os.environ.get("ZEN_QUOTA_CORDON_MAX_S", "600")
-        ),
-        zen_quota_burst_window_s=float(
-            os.environ.get("ZEN_QUOTA_BURST_WINDOW_S", "10")
-        ),
-        zen_quota_burst_cordon_s=float(
-            os.environ.get("ZEN_QUOTA_BURST_CORDON_S", "45")
-        ),
+        zen_egress_rotation=_parse_kv_int(os.environ.get("ZEN_EGRESS_ROTATION", "")),
         zen_egress_rotate_min_interval_s=float(
             os.environ.get("ZEN_EGRESS_ROTATE_MIN_INTERVAL_S", "1800")
         ),
-        zen_egress_rotation=_parse_kv_int(os.environ.get("ZEN_EGRESS_ROTATION", "")),
+        zen_egress_rotate_retry_cooldown_s=float(
+            os.environ.get("ZEN_EGRESS_ROTATE_RETRY_COOLDOWN_S", "900")
+        ),
         zen_egress_token_rotation=_parse_kv_int(
             os.environ.get("ZEN_EGRESS_TOKEN_ROTATION", "")
         ),

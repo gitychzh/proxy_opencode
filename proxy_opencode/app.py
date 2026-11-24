@@ -60,26 +60,6 @@ def _warn_about_unrecoverable_pool(
             "08:00 window reset"
         )
         return
-    if not settings.zen_rotate_on_hard_429:
-        logger.warning(
-            "ZEN_ROTATE_ON_HARD_429 is off: a hard 429 will NOT re-dial the "
-            "device by itself. Pool-wide exhaustion still escalates "
-            "(rotation on the last usable bucket), but a single burned "
-            "bucket only returns after ZEN_EGRESS_ROTATE_MIN_INTERVAL_S "
-            "passes and a threshold fires"
-        )
-    for name, budget in settings.zen_egress_token_rotation.items():
-        threshold = settings.zen_egress_rotation.get(name, 0)
-        if budget > 5_000_000 or (threshold and threshold > 200):
-            logger.warning(
-                "rotation threshold for %s looks unreachable "
-                "(requests=%s tokens=%s): the upstream burned a whole day's "
-                "allowance in ~1.8M estimated tokens on 2026-10-29, so a "
-                "multi-million budget never fires before the hard 429 does",
-                name,
-                threshold,
-                budget,
-            )
     if settings.zen_egress_last_resort:
         logger.warning(
             "ZEN_EGRESS_LAST_RESORT=%s: these buckets only receive traffic "

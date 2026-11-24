@@ -256,29 +256,36 @@ def test_egress_cooldown_defaults_and_env(monkeypatch):
     assert s.zen_egress_cooldown_max_s == 9.0
 
 
-def test_quota_cordon_cap_defaults_match_the_pool(monkeypatch):
-    """The 429 bench cap must default to 600 everywhere it is declared.
+def test_rotation_pacing_defaults_match_the_rotator(monkeypatch):
+    """The two rotation guards must default identically in Settings and code.
 
-    Regression: ``Settings`` defaulted to 1800 (and load_settings read "1800"
-    from the environment) while ``EgressPool`` defaulted to 600 and the docs
-    plus ``deploy/ecs/env.example`` had already retired 1800 — a deployment
-    that simply never set ZEN_QUOTA_CORDON_MAX_S ran the value the post-mortem
-    had rejected (on 2026-10-29 a pool-wide short-window throttle stretched
-    ~12 minutes of outage into 30 minutes of 503s).
+    Regression shape this pins: a value declared in ``Settings`` but read
+    from a different default inside the component, so a deployment that
+    simply never sets the env var runs a number no doc mentions. There are
+    now exactly two guards — the floor between two SUCCESSFUL re-dials and
+    the cooldown before a FAILED one is retried (owner 2026-11-25: no
+    per-window attempt caps).
     """
 
-    from proxy_opencode.egress.pool import EgressPool, EgressSpec
+    from proxy_opencode.egress.rotate import (
+        ROTATION_MIN_INTERVAL_S,
+        ROTATION_RETRY_COOLDOWN_S,
+    )
 
-    spec = EgressSpec("a", "http://a:10001")
     monkeypatch.setenv("UPSTREAM_MODE", "zen-direct")
-    monkeypatch.delenv("ZEN_QUOTA_CORDON_MAX_S", raising=False)
+    monkeypatch.delenv("ZEN_EGRESS_ROTATE_MIN_INTERVAL_S", raising=False)
+    monkeypatch.delenv("ZEN_EGRESS_ROTATE_RETRY_COOLDOWN_S", raising=False)
     s = config.load_settings()
-    assert s.zen_quota_cordon_max_s == 600.0
-    assert s.zen_quota_cordon_max_s == config.Settings().zen_quota_cordon_max_s
-    assert EgressPool([spec])._quota_cordon_max_s == 600.0  # noqa: SLF001
+    assert s.zen_egress_rotate_min_interval_s == ROTATION_MIN_INTERVAL_S == 1800.0
+    assert (
+        s.zen_egress_rotate_retry_cooldown_s == ROTATION_RETRY_COOLDOWN_S == 900.0
+    )
 
-    monkeypatch.setenv("ZEN_QUOTA_CORDON_MAX_S", "0")
-    assert config.load_settings().zen_quota_cordon_max_s == 0.0
+    monkeypatch.setenv("ZEN_EGRESS_ROTATE_MIN_INTERVAL_S", "60")
+    monkeypatch.setenv("ZEN_EGRESS_ROTATE_RETRY_COOLDOWN_S", "30")
+    s = config.load_settings()
+    assert s.zen_egress_rotate_min_interval_s == 60.0
+    assert s.zen_egress_rotate_retry_cooldown_s == 30.0
 
 
 def test_fallback_recover_after_floor(monkeypatch):

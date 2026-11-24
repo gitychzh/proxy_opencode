@@ -107,8 +107,8 @@ opencode 1.19.4 客户端协议）；另保留 `opencode-serve`（驱动本机�
 排障顺序：**传输 → prompt 新鲜度 → session → 才怀疑 IP 配额**；不得仅凭 429
 触发换 IP。
 
-**2026-11-14 判据修正（活体账本证据，覆盖旧判据）**：`Retry-After` 指向 UTC0
-**不再是**真实配额的充分判据——同一出口 IP 在 429 波后不换 IP 即恢复 200
+**2026-11-14 判据修正（已被下面 2026-11-25 的定稿覆盖，保留作证据链）**：
+`Retry-After` 指向 UTC0 **不再是**真实配额的充分判据——同一出口 IP 在 429 波后不换 IP 即恢复 200
 （telecom `49.70.120.167` 10:33 UTC 429 → 11:39 连续 200；cc9
 `116.147.31.182` 10:33 429 → 11:34 opencode CLI 金标准 200），且波及三个
 不同运营商 IP 同秒发生（10:33:18-20）。上游存在**共享池维度的阵发节流**，
@@ -119,16 +119,25 @@ CLI 429 = 上游真节流（换 IP 重置额度）。该对照已自动化为常
 JSONL；`--auto-rotate` 在 CLI 确认后调用管理面换 IP）。CLI 版本漂移由
 每日同步脚本检查（npm latest != 固定 pin 时 journal 告警）。
 
-**2026-11-17 判据补充（代码已落地，0.8.34）**：**多桶同窗硬 429 本身就是
-共享池阵发的直接证据，无需再跑 CLI 对照**——独立 per-IP 配额耗尽不可能在
-同一秒级窗口命中多家运营商。实测 15:49:10-13 UTC：cc9 / owin10-mobile /
-owin10-telecom 三家 3 秒内一起 429（`Retry-After` 29448-29450s），15:49:21
-同一台 telecom 即 200 并解除 cordon。`EgressPool` 现在按
-`>= 2 个不同桶在 ZEN_QUOTA_BURST_WINDOW_S(10s) 内硬 429` 判
-`free_quota_burst`（静默 `ZEN_QUOTA_BURST_CORDON_S=45s`），并把同窗内已判
-`free_quota_exhausted` 的桶回溯缩短（账本 `cordon_shortened`）；同桶连续 2 次
-burst 判决后升级回 600s 日配额。**看到 `cordon_reason=free_quota_burst`
-不要查额度**。单桶孤立硬 429 仍按日配额处置（600s）。
+**2026-11-25 判据定稿（owner 规则，0.8.44）——只有一条**：看 429 的
+`Retry-After`。
+
+- **`Retry-After` 落在下一次 08:00 Asia/Shanghai（±1h）** → 该出口 IP 的额度
+  真的用完了：cordon 该桶（`ZEN_EGRESS_CORDON_S`，默认 300s，任意一次 200 立即
+  解除）并让设备侧换 IP。判据实现见 `egress/models.py:is_window_reset_429`。
+- **其余一切 429（无 header / header 很短 / header 指向别处）** → 瞬时限额：
+  只降权几秒，重试走**同一个地址**，**不 cordon、绝不换 IP**。
+  依据：同一地址在「日配额」判决后 1s/4s/8s 就又 200；199 条带时间戳的生产 429
+  全部落在 08:00–08:58 CST，另 2 条无 header。
+
+据此**已删除**三层「第二猜测」（它们都对 header 已明说的事实再猜一次，各自
+造成过事故）：共享池阵发判别 `free_quota_burst`（0.8.34 引入，45s 静默）、
+新地址豁免 `fresh_address()`（0.8.42 引入）、每窗口请求数 / token 闸门
+（`ZEN_EGRESS_ROTATION` / `ZEN_EGRESS_TOKEN_ROTATION`，现仅写日志观测）。
+**不要恢复它们。** 也不要有每窗口换 IP 次数上限：旧的 `MAX_ROTATIONS_PER_WINDOW=5`
+在池子全灭时填满，网关再也拿不到可用 IP（2026-11-25 事故，只能人工强制轮换）。
+风暴闸只有 `ROTATION_MIN_INTERVAL_S`（成功后静默）与
+`ROTATION_RETRY_COOLDOWN_S`（失败重试节奏），池子全灭时绕过前者。
 
 **排障红线**：桶出口上**成功（200）**的活体调用会消耗该 IP 当日额度——实验少而
 精、clone-first（原样先行）；429/403/401/传输失败不烧额度。

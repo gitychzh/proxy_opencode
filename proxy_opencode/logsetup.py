@@ -96,10 +96,13 @@ FIELDS = (
     "dropped",
     "estimated_input",
     "max_tokens",
-    # Rotation trigger provenance (egress/counters.record): the upstream
-    # meters tokens, so the trigger reports both meters and which one fired.
+    # Per-window observation (egress/counters.record): the two meters are
+    # logged when a bucket crosses an informational budget. They never
+    # trigger a rotation (owner 2026-11-25), so this is operator context
+    # only — "how much did this address take before the upstream said 429".
     "tokens",
     "token_budget",
+    "request_budget",
     "unit",
     # IP-identity provenance (egress/pool ip_changed, rotate prefix_mismatch,
     # counters.record) — the whole rotation story is "which IP did we leave,

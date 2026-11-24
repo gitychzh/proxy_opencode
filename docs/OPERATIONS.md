@@ -10,12 +10,15 @@
 > ⚠️ 版本分层：§2/§6 中标注 0.8.6~0.8.9 的策略（如单桶故障规则）是**当时实现，
 > 原文保留作变更史**；0.8.22 起 cordon 桶零可达、全 cordon 直接交备用链。
 >
-> **`ZEN_ROTATE_ON_HARD_429` 的现值（2026-11-24 更正）**：本段此前写「0.8.19 起
-> 生产已关闭 429 自动轮换」，该结论**已作废**——配额按出口 IP 计量，关掉它就等于
-> 让烧穿的桶只能干等窗口重置。生产必须为 `true`（`deploy/ecs/env.example` 已标定）；
-> 2026-11-24 正是因为生产误设为 `false`，三桶硬 429 后循环重试同一批 IP 一个多小时。
-> 0.8.41 起池子全灭另有 `on_deadlock` 兜底（不受该开关约束），但单桶烧穿仍依赖它为
-> `true`。冲突时以 `CHANGELOG.md` 最新版本条目为准。
+> **换 IP 触发规则（0.8.44 定稿，owner 2026-11-25）**：上游 429 的
+> `Retry-After` 落在下一次 08:00 Asia/Shanghai（±1h）才是真额度耗尽 → cordon
+> `ZEN_EGRESS_CORDON_S` 秒 + 让设备侧换 IP；**其余 429 一律只降权几秒、重试同一
+> 地址，不换 IP**。`ZEN_ROTATE_ON_HARD_429`、`ZEN_QUOTA_CORDON_MAX_S`、
+> `ZEN_QUOTA_BURST_*` 这些变量**已删除**，`ZEN_EGRESS_ROTATION` /
+> `ZEN_EGRESS_TOKEN_ROTATION` **只剩日志观测作用**。风暴闸是
+> `ZEN_EGRESS_ROTATE_MIN_INTERVAL_S`（成功后静默）与
+> `ZEN_EGRESS_ROTATE_RETRY_COOLDOWN_S`（失败重试节奏）。
+> 冲突时以 `CHANGELOG.md` 最新版本条目为准。
 
 ## 1. 现状（0.8.x 双容器）
 
@@ -197,13 +200,13 @@ rollback 镜像；③上传包用完即删，部署树里不许出现 `__pycache
 
 ```
 ZEN_EGRESS_PROXIES / ZEN_EGRESS_EXPECT_PREFIX / ZEN_EGRESS_ROTATION   # 三处桶清单必须同步
-ZEN_QUOTA_CORDON_MAX_S=600     # 429 硬隔离封顶（0=隔离到日界；见 §4.1 结尾）
-ZEN_EGRESS_TOKEN_ROTATION      # 主触发：每桶每窗口估算 prompt tokens 上限（生产 1.2M，见下）
-ZEN_ROTATE_ON_HARD_429=true    # 硬 429 = IP 配额判决 → 立即换 IP（0.8.6 起生产开启）
+ZEN_EGRESS_CORDON_S=300        # 429 真配额判决的隔离时长（到期自测，200 立即解除）
+ZEN_EGRESS_ROTATION / ZEN_EGRESS_TOKEN_ROTATION   # 仅日志观测（0.8.44 起无闸门作用）
 ZEN_BUN_TRANSPORT=1            # 传输栈门：生产必须走 bun
 ZEN_MARKER_MODE=full           # bridge 注记过不了 body 门
 PUBLIC_MODELS=deepseek-ai/deepseek-v4.1-flash:DeepSeek V4.1 Flash:big-pickle
-ZEN_EGRESS_ROTATE_MIN_INTERVAL_S=1800   # 硬 429 换 IP 下限，防轮换风暴
+ZEN_EGRESS_ROTATE_MIN_INTERVAL_S=1800      # 成功换 IP 后的静默下限，防轮换风暴
+ZEN_EGRESS_ROTATE_RETRY_COOLDOWN_S=900     # 失败换 IP 的定时器重试节奏
 ZEN_TTFB_S=60                  # 响应头超时（只约束首字节，默认 60s）
 ZEN_TTFB_DEMOTED_S=15          # 降权桶的响应头超时（只缩短，0=关闭分级）
 ZEN_EGRESS_COOLDOWN_S=20       # 单次失败→降权秒数（×连续次数，不再移出轮换）
@@ -220,8 +223,8 @@ blackout** 时才接管。理由：0.8.5 的规则在备用链（proxy_ms）欠�
 429 都放大成硬 503，而当时另外三个桶全部健康。失败的桶只是排到选择顺序末尾
 （`egress_cooldown`，20s × 连续次数，上限 300s），下一请求正常回到轮询——包括
 它自己；成功一次立即恢复。**任何次数的传输失败都不 cordon**。cordon 只留给
-IP 域判决（硬 429、free-tier 403），且 0.8.7 起时长封顶
-`ZEN_QUOTA_CORDON_MAX_S`。与此配套，处于降权状态的桶只拿到
+IP 域判决（窗口重置 429、free-tier 403），时长由 `ZEN_EGRESS_CORDON_S` 决定
+（默认 300s；到期自动回轮换重测，任意一次 200 立即解除）。与此配套，处于降权状态的桶只拿到
 `ZEN_TTFB_DEMOTED_S` 的首字节期限，避免同一个腿让用户连等两个满分钟。
 
 **EXPECT_PREFIX 是审计字段，不是可用性开关**（2026-10-25 起）：IP 一变即解除
@@ -357,56 +360,48 @@ IP 解决。**不得仅凭 429 触发换 IP**（2026-10-25 曾因此单日换 IP
 > 旧的「账号级额度」结论**不再作为依据**；`quota_blackout` 机制保留——真正的
 > 额度耗尽确实存在，但它表现为**所有模型、所有 IP 同时 429**，且换成 CLI 也一样。
 
-`ZEN_ROTATE_ON_HARD_429` **生产已开启（0.8.6）**：硬 429 = IP 配额判决 → 立即
-换 IP。证据链（2026-10-29 定案）：09:15 实测同账号在 mobile 硬 429 时
-telecom/cc9 继续 42 发全 200（额度按 IP 计）；cc9 实弹换 IP
-（122.195.202.133 → 112.83.208.198）后立即恢复服务。防风暴靠
-`ZEN_EGRESS_ROTATE_MIN_INTERVAL_S=1800`（同桶两次成功轮换下限 30 分钟）+
-`ROTATION_RETRY_COOLDOWN_S`（失败重试冷却）。**每窗口 5 次上限已于 0.8.43
-删除**——它在 2026-11-25 让三个桶在池子已 bench 的情况下再也换不了 IP，网关
-只能人工强制轮换才恢复。
+**换 IP 的唯一触发（0.8.44 定稿）**：429 的 `Retry-After` 落在下一次 08:00
+Asia/Shanghai（±1h）→ 判真配额，cordon `ZEN_EGRESS_CORDON_S`（默认 300s）并换
+IP；其余 429 只降权几秒、重试同一地址。证据链（2026-10-29 定案）：09:15 实测
+同账号在 mobile 硬 429 时 telecom/cc9 继续 42 发全 200（额度按 IP 计）；cc9 实弹
+换 IP（122.195.202.133 → 112.83.208.198）后立即恢复服务。防风暴靠
+`ZEN_EGRESS_ROTATE_MIN_INTERVAL_S=1800`（成功后静默）+ 
+`ZEN_EGRESS_ROTATE_RETRY_COOLDOWN_S=900`（失败重试节奏）。**每窗口 5 次上限已于
+0.8.43 删除**——它在 2026-11-25 让三个桶在池子已 bench 的情况下再也换不了 IP，
+网关只能人工强制轮换才恢复。
 `401 AuthError: Missing API key` = 模型门：请求了付费裸 ID（`deepseek-v4.1-flash`
 这类没有 `-free`/`big-pickle` 的 id）。公开别名要靠 `PUBLIC_MODELS` 第三段或
 `ZEN_MODEL_MAP` 映射到免费 id——0.7.17 起两者都生效，别名发布即映射。
 `403 FreeTierError` = 形状门（内置工具名不全或 `stream:false`）+ 出口 IP 门槛
 （防御路径）；网关按 `ZEN_TOOLS_MODE=full` 注入全部 12 个内置工具。
 
-**429 的 Retry-After 不等于"这个 IP 今天废了"（0.8.7 定案）**：硬 429 的
-`Retry-After` 一律指向窗口重置（最多约 12h），但真实条件常常十几分钟就恢复。
-2026-10-29 实测：`owin10-mobile` 的 `36.149.54.10` 在 12:34:55 UTC 被判
+**429 的 Retry-After 不等于"这个 IP 今天废了"（0.8.7 定案，0.8.44 收紧）**：
+真配额 429 的 `Retry-After` 指向窗口重置（最多约 12h），但真实条件常常十几分钟
+就恢复。2026-10-29 实测：`owin10-mobile` 的 `36.149.54.10` 在 12:34:55 UTC 被判
 `free_quota_exhausted`（`Retry-After=41106s`），12:47:05 **同一个 IP** 回来
-200；`cc9` 同样在 12:01 判隔离、12:47 恢复。所以 0.8.7 起隔离时长封顶
-`ZEN_QUOTA_CORDON_MAX_S`（默认 600s，2026-10-29 晚实测 1800s 在整池同时被
-短窗限流时把故障拉长到 30 分钟；实测恢复 ~12 分钟，故收紧），到期自动回轮换，任意一次 200 立即
-解除——429 不烧额度，重试是免费的。看到 `cordon` 事件里
-`capped_from_window_s` 远大于 `cordon_s` 就是这个封顶在生效。
+200；`cc9` 同样在 12:01 判隔离、12:47 恢复。所以 bench 一律短：`ZEN_EGRESS_CORDON_S`
+（默认 300s）到期自动回轮换重测，任意一次 200 立即解除——429 不烧额度，重试是
+免费的。
 **判据**：若某桶被隔离后一直不回来，先看 `cordon_remaining_s` 是否还有几十秒
-（说明在封顶循环里），而不是直接判定"额度到日界"。
+（说明在 bench 循环里），而不是直接判定"额度到日界"。
 
-**多桶同秒硬 429 = 共享池阵发节流，不是「额度耗尽」（0.8.34 定案）**：上游按
-网段滚动窗口限流，这个节流的应答与日配额耗尽**完全同形**（429 +
-`Retry-After` 指向 UTC0）。2026-11-17 实测：15:49:10-13 UTC，`cc9` /
-`owin10-mobile` / `owin10-telecom`（三家运营商）3 秒内一起硬 429，
-`Retry-After` 29448-29450s；15:49:21 **同一个** `owin10-telecom` 就 200 并把
-cordon 解除——真日配额不可能 8 秒自愈。当时旧逻辑把三个桶全判
-`free_quota_exhausted` + bench 600s，全池零可达，客户端读到的是「免费额度用完
-了」，实际一度额都没烧。
-
-判据与处置：**>= 2 个不同桶在 `ZEN_QUOTA_BURST_WINDOW_S`（默认 10s）内硬 429 ⇒
-阵发**（独立 per-IP 耗尽不可能同时命中多个运营商），判 `free_quota_burst`，
-只静默 `ZEN_QUOTA_BURST_CORDON_S`（默认 45s），并把窗口内已被判日配额的桶一起
-缩短（账本 `cordon_shortened`）。同桶连续 2 次 burst 判决后升级回日配额 600s
-（真耗尽时不再每 45s 免费撞击）。看到 `cordon_reason` 是
-`free_quota_burst` 就不要去查额度——那是网段抖动。
+**不要再用「多桶同秒 429」推阵发（0.8.44 删除该判别）**：0.8.34 曾按「≥2 个桶在
+10s 内硬 429」判 `free_quota_burst`（45s 静默）。这个判别是多余的：每个桶的
+header 自己就说明了它的额度状态，多桶同时 429 只说明三个地址同时用完（或同时
+撞上限流），处置本来就一样——各自 bench + 各自换 IP。真实证据（2026-11-17
+15:49:10-13 UTC 三桶 3 秒内一起 429、15:49:21 同一个 telecom 就 200）已被
+「同一地址 1s/4s/8s 即恢复」的更大样本覆盖，说明**短 bench + 换 IP** 才是正解，
+而不是给阵发单独发明一种判决。`cordon_reason=free_quota_burst` 与
+`cordon_shortened` 事件**不再产生**。
 
 ```bash
-# 一眼分辨：阵发 vs 真耗尽
+# 一眼看判决：哪些桶被 bench、为什么、多久
 ssh -p 222 root@115.29.231.25 'python3 -c "
 import json
-rows=[json.loads(l) for l in open(\"/opt/zen-gw/src/deploy/ecs/data/egress_events.jsonl\") if l.strip()]
+rows=[json.loads(l) for l in open(\"/opt/zen-gw/src/deploy/ecs/data/egress-events-next.jsonl\") if l.strip()]
 for r in rows[-200:]:
-    if r.get(\"event\") in (\"cordon\",\"cordon_shortened\"):
-        print(r[\"ts\"], r[\"egress\"], r.get(\"cordon_reason\") or r.get(\"to_reason\"))
+    if r.get(\"event\") == \"cordon\":
+        print(r[\"ts\"], r[\"egress\"], r.get(\"cordon_reason\"), r.get(\"retry_after_s\"))
 "'
 ```
 
@@ -447,8 +442,10 @@ docker logs zen-gw 2>&1 | grep -E "bun upstream attempt|answering 503|FALLBACK"
 | `rotation_requested` 但没有 `rotation_succeeded` | 设备侧没能换到新 IP（ISP 重发同地址 / agent 不可达） | 查该桶 agent `/healthz`；`ZEN_EGRESS_ROTATE_MIN_INTERVAL_S` 内不会重试 |
 
 排查顺序：**先看 `cordon_reason` 与 `rotation_*` 事件，再看 429 次数**。若
-`ZEN_ROTATE_ON_HARD_429=false`，单桶烧穿后不会自己换 IP——启动日志会明确告警
-（`_warn_about_unrecoverable_pool`），生产必须为 `true`（见 `deploy/ecs/env.example`）。
+`ZEN_EGRESS_ROTATION` / `ZEN_EGRESS_TOKEN_ROTATION` 都为空，就没有换 IP 的通道，
+真配额判决只能等 bench 到期——启动日志会明确告警
+（`_warn_about_unrecoverable_pool`）。生产必须列出所有有光猫的桶
+（见 `deploy/ecs/env.example`）。
 
 ### 4.3 流问题
 

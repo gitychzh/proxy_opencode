@@ -11,9 +11,12 @@ quota-window helpers); this module decides *which* bucket serves a request and
   them by name pinned every request to one bucket until its daily quota
   drained; when every bucket is saturated the request still proceeds
   (queueing upstream beats inventing a 502);
-* cordon rules: three consecutive transport failures cordon a bucket for a
-  cooldown; a hard upstream 429 (per-IP daily quota) cordons it until the next
-  daily window reset; an IP-scoped verdict is lifted when the IP changes;
+* 429 rule (owner decision 2026-11-25): the ONLY condition that means "this
+  egress IP is really burned" is a 429 whose body/headers carry a
+  ``Retry-After`` pointing at the next 08:00 window reset. Everything else —
+  including a 429 with no timestamp at all — is a momentary throttle: demote
+  the bucket for a few seconds and let the retry walk try again, never rotate.
+  A real verdict cordons briefly and asks the device side for a new IP;
 * a slow health loop polling each agent's ``GET /healthz``, recording the
   observed egress IP and reporting ``expect_prefix`` mismatches (audit only —
   enforcing that allowlist deadlocked the pool on 2026-10-25).
@@ -25,24 +28,28 @@ import asyncio
 import itertools
 import logging
 import time
-from datetime import datetime
 from typing import Protocol
 
 import httpx
 
 from .eventlog import EVENTS
 from .models import (
-    HARD_QUOTA_RETRY_AFTER_S,
-    QUOTA_BURST_CORDON_S,
-    QUOTA_BURST_ESCALATE_AFTER,
-    QUOTA_BURST_WINDOW_S,
     EgressSpec,
     EgressState,
     Lease,
+    is_window_reset_429,
     next_window_reset,
     seconds_to_window_reset,
     window_tz,
 )
+
+__all__ = [
+    "EgressPool",
+    "ReleaseObserver",
+    "next_window_reset",
+    "seconds_to_window_reset",
+    "window_tz",
+]
 
 logger = logging.getLogger("proxy_opencode.egress")
 
@@ -136,15 +143,9 @@ class EgressPool:
         {"free_quota_exhausted", "free_tier_rejected"}
     )
     # Cordon verdicts a *completed request* disproves (see
-    # ``_lift_cordon_on_success``). The soft throttle is included: a 200
-    # while benched for a short Retry-After means the throttle is gone.
+    # ``_lift_cordon_on_success``).
     _SUCCESS_LIFTABLE_CORDON_REASONS = frozenset(
-        {
-            "free_quota_exhausted",
-            "free_quota_soft",
-            "free_quota_burst",
-            "free_tier_rejected",
-        }
+        {"free_quota_exhausted", "free_tier_rejected"}
     )
 
     def __init__(
@@ -158,9 +159,6 @@ class EgressPool:
         failure_threshold: int = 3,
         cooldown_s: float = 20.0,
         cooldown_max_s: float = 300.0,
-        quota_cordon_max_s: float = 600.0,
-        quota_burst_window_s: float = QUOTA_BURST_WINDOW_S,
-        quota_burst_cordon_s: float = QUOTA_BURST_CORDON_S,
         probe_fail_tolerance: int = 1,
         observer: ReleaseObserver | None = None,
         last_resort: frozenset[str] = frozenset(),
@@ -185,23 +183,6 @@ class EgressPool:
         # stops winning picks without ever being banned.
         self._cooldown_s = max(1.0, float(cooldown_s))
         self._cooldown_max_s = max(self._cooldown_s, float(cooldown_max_s))
-        # Ceiling on the hard-429 cordon (see the http_429 branch of
-        # release()). 0 disables the ceiling and restores the old
-        # "benched until the window reset" behaviour.
-        self._quota_cordon_max_s = max(0.0, float(quota_cordon_max_s))
-        # Shared-pool burst discriminator (2026-11-17). The upstream throttles
-        # a rolling window per network segment and answers that throttle with
-        # the daily-quota shape (429 + Retry-After -> UTC0). Treating it as a
-        # daily verdict benched all three buckets for 600s each time, turning
-        # a 3-second upstream hiccup into a 10-minute pool outage that clients
-        # read as "free usage limit reached" while no allowance was actually
-        # burned. >= 2 distinct buckets hard-429ing inside the window is a
-        # burst (independent per-IP exhaustion cannot be that simultaneous).
-        self._burst_window_s = max(0.0, float(quota_burst_window_s))
-        self._burst_cordon_s = max(0.0, float(quota_burst_cordon_s))
-        # (monotonic ts, bucket name) of recent hard 429 verdicts, pruned to
-        # the burst window on every use.
-        self._hard_429_log: list[tuple[float, str]] = []
         # Consecutive soft probe failures tolerated before a bucket is pulled
         # (see _probe_one). Never below 1: a tolerance of 0 would mean "pull
         # the bucket before the first failure", which is the same as 1.
@@ -278,17 +259,6 @@ class EgressPool:
             ),
             affinity_ttl_s=float(
                 getattr(settings, "zen_egress_affinity_ttl_s", 600) or 600
-            ),
-            # No `or` default here: 0 is a meaningful value (disable the
-            # ceiling and fall back to "benched until the window reset").
-            quota_cordon_max_s=float(
-                getattr(settings, "zen_quota_cordon_max_s", 600.0)
-            ),
-            quota_burst_window_s=float(
-                getattr(settings, "zen_quota_burst_window_s", QUOTA_BURST_WINDOW_S)
-            ),
-            quota_burst_cordon_s=float(
-                getattr(settings, "zen_quota_burst_cordon_s", QUOTA_BURST_CORDON_S)
             ),
             probe_fail_tolerance=int(
                 getattr(settings, "zen_egress_probe_fail_tolerance", 1) or 1
@@ -725,11 +695,7 @@ class EgressPool:
         now = time.monotonic()
         state.egress_ip = ip
         # A rotation that actually landed on a DIFFERENT address starts that
-        # address's slate clean; the fresh-address attribution rule reads
-        # this. A same-IP re-issue is deliberately excluded — the ONT
-        # re-dialled and the ISP handed back the same address, whose daily
-        # allowance is still spent, so calling it "fresh" would suppress the
-        # one verdict that is correct for it.
+        # address's traffic count at zero, so the ledger reads per-address.
         #
         # ``ip_from`` covers the process-start case: the rotator captured the
         # pre-attempt address even when no probe had landed yet, so
@@ -738,7 +704,6 @@ class EgressPool:
         before = previous or ip_from or ""
         if before and before != ip:
             state.served_on_ip = 0
-            state.egress_ip_changed_at = now
         if ip_at:
             state.egress_ip_at = ip_at
         state.last_probe_ok = True
@@ -799,23 +764,18 @@ class EgressPool:
             state.failures = 0
             state.last_error = ""
             # One more completed call against this address's allowance; the
-            # hard-429 attribution rule below reads it.
+            # attribution detail in the 429 ledger row reads it.
             state.served_on_ip += 1
-            # A completed request proves the burst is over: the next hard 429
-            # gets the cheap burst verdict again instead of being escalated to
-            # a daily bench.
-            state.burst_verdicts = 0
             # A success is the only proof the leg works again: drop the
             # demotion immediately so the bucket returns to its normal share
             # of rotation on the very next pick.
             state.cooldown_until = 0.0
-            # Same proof applies to an IP-scoped cordon: the cap in
-            # ZEN_QUOTA_CORDON_MAX_S exists so an expired verdict gets
-            # re-tested, and the re-test answering 200 must end the bench
-            # right there. Without this the capped window ran to its full
-            # length even after the leg demonstrably worked — OPERATIONS
-            # §4.1 and the 0.8.7 changelog both promise "任意一次 200 立即
-            # 解除" (a 429 costs no quota, so the retry is free).
+            # Same proof applies to an IP-scoped cordon: the bench is short
+            # (ZEN_EGRESS_CORDON_S) precisely so an expired verdict gets
+            # re-tested, and a re-test answering 200 must end it right there.
+            # Without this the window ran to its full length even after the
+            # leg demonstrably worked — OPERATIONS §4.1 promises "任意一次
+            # 200 立即解除" (a 429 costs no quota, so the retry is free).
             self._lift_cordon_on_success(state, now)
             # The ok path used to return before the observer ran, which
             # meant counters.record() never saw a single completed request
@@ -830,124 +790,36 @@ class EgressPool:
         state.last_error = kind or "error"
         state.last_error_at = now
         if kind == "http_429":
-            # 429 归因（owner rule, 2026-11-25 — replaces the old
-            # "no Retry-After == exhausted" reading):
+            # 429 只分两种（owner rule, 2026-11-25）：
             #
-            #   * Retry-After pointing at the next 08:00 CST window reset
-            #     (tens of thousands of seconds) => the per-IP daily allowance
-            #     really is gone. This is the ONLY answer a new IP cures, so
-            #     cordon the address and ask the rotator for a re-dial.
-            #   * Any other 429 (no Retry-After, or a short one) => a momentary
-            #     throttle. Retrying the same address a moment later simply
-            #     works, so do NOT bench it and do NOT reboot an ONT for it.
-            #
-            # The data behind the split (2026-11-25 production): one bucket
-            # answered 200 six seconds before a hard 429; a 45s-paced probe
-            # produced 200/429/200/429/200 on ONE address; each bucket logged
-            # 50+ 200s beside 50+ 429s in the same hour. A per-IP daily
-            # allowance cannot behave like that. The old classifier called a
-            # MISSING header "exhausted" and benched all three buckets until
-            # the next day, which (with the retired rotation cap) took the
-            # whole gateway down.
-            #
-            # Scope is per-IP, settled 2026-10-29 09:15: mobile hard-429'd
-            # while telecom/cc9 answered 42 requests with 200s, and cc9
-            # recovered immediately after an IP change.
-            daily_reset = (
-                retry_after_s is not None
-                and retry_after_s > HARD_QUOTA_RETRY_AFTER_S
-            )
-            if not daily_reset:
-                # Momentary throttle: demote so the retry walk prefers a
-                # sibling, but keep the bucket in rotation and clear the
-                # verdict on its next 200. Never reaches the rotator.
+            # * 拿不到时间戳，或时间戳不指向 08:00 窗口重置 —— 瞬时限额。
+            #   降权几秒，重试走下一桶就行，**绝不换 IP**（实测同一地址
+            #   200/429 交替，最短 1 秒后就又 200；为它重启光猫是 2026-10-25
+            #   的 32/20/13 次空转）。
+            # * 时间戳落在下一次 08:00 Asia/Shanghai —— 真配额。cordon 一小段
+            #   （ZEN_EGRESS_CORDON_S，到期自动回来重试）并让设备侧换 IP。
+            if not is_window_reset_429(retry_after_s):
                 self._enter_cooldown(state, now, "http_429_momentary")
-                self._notify_observer(state, ok, kind, retry_after_s)
+                self._notify_observer(
+                    state, ok, "http_429_momentary", retry_after_s
+                )
                 return
-            peers = self._note_hard_429(state, now)
-            # A per-IP daily allowance cannot be spent by an address that has
-            # completed ZERO calls, so a hard 429 on a freshly-issued IP is a
-            # mis-attributed verdict: bench it cheaply instead of rebooting
-            # the ONT (2026-11-24 08:06:42: cc9 rotated onto 112.83.208.252
-            # and hard-429'd on its first request 22s later).
-            fresh_address = state.fresh_address()
-            if fresh_address:
-                logger.warning(
-                    "daily-shaped 429 on a freshly-issued egress IP with no "
-                    "completed call: not a daily-quota verdict",
-                    extra={
-                        "egress": state.spec.name,
-                        "egress_ip": state.egress_ip,
-                        "peers": ";".join(peers),
-                        "retry_after_s": retry_after_s,
-                    },
-                )
-                EVENTS.emit(
-                    "hard_429_on_fresh_ip",
-                    egress=state.spec.name,
-                    egress_ip=state.egress_ip,
-                    peers=";".join(peers),
-                    retry_after_s=retry_after_s,
-                )
-            if (
-                self._burst_cordon_s > 0
-                and (len(peers) >= 2 or fresh_address)
-                and state.burst_verdicts < QUOTA_BURST_ESCALATE_AFTER
-            ):
-                state.burst_verdicts += 1
-                self._enter_cordon(
-                    state,
-                    now + self._burst_cordon_s,
-                    "free_quota_burst (shared-pool burst throttle)",
-                    event_reason="free_quota_burst",
-                    detail={
-                        "peers": ";".join(peers),
-                        "retry_after_s": round(retry_after_s, 1)
-                        if retry_after_s is not None
-                        else None,
-                        "cordon_s": round(self._burst_cordon_s, 1),
-                    },
-                )
-                self._shorten_burst_cordons(now, self._burst_cordon_s)
-                # A burst is not a burned allowance: keep it away from the
-                # rotator (rebooting every bucket of a shared hiccup is the
-                # 2026-10-25 storm). It escalates to the daily branch after
-                # QUOTA_BURST_ESCALATE_AFTER verdicts, where the re-dial is
-                # correct.
-                kind = "http_429_burst"
-                self._notify_observer(state, ok, kind, retry_after_s)
-                return
-            # Genuine daily exhaustion: cordon the address and ask for a new
-            # one. Duration is capped by ZEN_QUOTA_CORDON_MAX_S because the
-            # Retry-After outlives the real condition (2026-10-29: mobile was
-            # cordoned with Retry-After 41106s and answered 200 on the SAME IP
-            # 12 minutes later), so an expired verdict is re-tested and a
-            # single 200 lifts it.
-            window_s = seconds_to_window_reset()
-            capped = (
-                min(window_s, self._quota_cordon_max_s)
-                if self._quota_cordon_max_s > 0
-                else window_s
-            )
             self._enter_cordon(
                 state,
-                now + capped,
-                "free_quota_exhausted (per-IP daily quota)",
+                now + self._cordon_s,
+                "free_quota_exhausted (429 names the 08:00 window reset)",
                 event_reason="free_quota_exhausted",
                 detail={
-                    "reset_at": datetime.fromtimestamp(
-                        next_window_reset(), tz=window_tz
-                    ).isoformat(),
                     "retry_after_s": round(retry_after_s, 1)
                     if retry_after_s is not None
                     else None,
-                    "cordon_s": round(capped, 1),
-                    "capped_from_window_s": round(window_s, 1),
+                    "served_on_ip": state.served_on_ip,
+                    "cordon_s": round(self._cordon_s, 1),
                 },
             )
-            # If this verdict took the LAST usable bucket out of rotation the
-            # pool must ask the device side for a new IP rather than re-test
-            # the same burned address when the cordon expires.
+            # A cordon stops the release flow, so only this path can ask for a
+            # new address; it does so only once the pool has nothing usable
+            # left (never for a single bucket while a sibling still serves).
             self._note_deadlock(state, now, "free_quota_exhausted")
         elif kind == "free_tier_rejected":
             # The free-tier gate flagged this bucket's egress IP: it cannot
@@ -1045,70 +917,6 @@ class EgressPool:
         lease.released = True
         lease.state.inflight = max(0, lease.state.inflight - 1)
 
-    def _note_hard_429(self, state: EgressState, now: float) -> list[str]:
-        """Record a hard-429 verdict; return the buckets seen inside the window.
-
-        The upstream's burst throttle hits every egress of a shared network
-        segment at once (2026-11-17 15:49:10-13 UTC: cc9, mobile and telecom
-        inside 3 seconds). Independent per-IP daily exhaustion can never be
-        that simultaneous, so the number of distinct buckets inside
-        ``_burst_window_s`` is the discriminator between "shared-pool hiccup"
-        and "this IP's allowance is gone".
-        """
-
-        self._hard_429_log.append((now, state.spec.name))
-        cutoff = now - self._burst_window_s
-        self._hard_429_log = [row for row in self._hard_429_log if row[0] >= cutoff]
-        peers: list[str] = []
-        for _, name in self._hard_429_log:
-            if name not in peers:
-                peers.append(name)
-        return peers
-
-    def _shorten_burst_cordons(self, now: float, seconds: float) -> None:
-        """Re-classify recent daily-quota benches as shared-pool bursts.
-
-        Only verdicts issued moments ago (they are the ones this burst
-        disproves) qualify, and only towards a *shorter* deadline: a bucket
-        that is somehow benched past ``now + seconds`` keeps its deadline.
-        The escalated case (``burst_verdicts`` reached the cap) never calls
-        this, so a genuinely exhausted allowance still gets the daily bench.
-        """
-
-        target = now + seconds
-        for st in self._states:
-            if not st.cordoned(now):
-                continue
-            if st.cordon_reason.split(" (", 1)[0] != "free_quota_exhausted":
-                continue
-            if st.burst_verdicts >= QUOTA_BURST_ESCALATE_AFTER:
-                # Already re-tested at the burst rate this many times: the
-                # allowance really is gone, keep the daily bench.
-                continue
-            if target >= st.cordoned_until:
-                continue
-            was_s = st.cordon_remaining_s(now)
-            st.cordoned_until = target
-            st.cordon_reason = "free_quota_burst (shared-pool burst throttle)"
-            st.burst_verdicts += 1
-            logger.warning(
-                "egress cordon shortened: shared-pool burst, not a per-IP daily quota",
-                extra={
-                    "egress": st.spec.name,
-                    "cordon_reason": "free_quota_exhausted->free_quota_burst",
-                    "retry_after_s": round(was_s, 1),
-                    "cap": round(seconds, 1),
-                },
-            )
-            EVENTS.emit(
-                "cordon_shortened",
-                egress=st.spec.name,
-                from_reason="free_quota_exhausted",
-                to_reason="free_quota_burst",
-                cordon_was_s=round(was_s, 1),
-                cordon_s=round(seconds, 1),
-            )
-
     def _enter_cordon(
         self,
         state: EgressState,
@@ -1154,20 +962,6 @@ class EgressPool:
             logger.error(
                 "egress cordoned: upstream daily quota exhausted",
                 extra={"egress": state.spec.name, **detail},
-            )
-        elif core == "free_quota_soft":
-            logger.warning(
-                "egress cordoned: upstream soft throttle",
-                extra={"egress": state.spec.name, "reason": reason, **detail},
-            )
-        elif core == "free_quota_burst":
-            # Deliberately WARNING, not ERROR: this is a shared-pool burst the
-            # whole segment sees at once, not this bucket's allowance running
-            # out. Logging it as "daily quota exhausted" is what sent operators
-            # chasing a quota that was never burned (2026-11-17).
-            logger.warning(
-                "egress cordoned: shared-pool burst throttle (short silence)",
-                extra={"egress": state.spec.name, "reason": reason, **detail},
             )
         elif core == "free_tier_rejected":
             logger.error(
@@ -1236,8 +1030,8 @@ class EgressPool:
         the token bucket to refill" situation: the allowance is metered per
         egress IP and only a fresh IP gets a fresh allowance, which is
         exactly what the device-side rotation provides. Without this the
-        cordon alone is the only response, and the capped cordon
-        (``ZEN_QUOTA_CORDON_MAX_S``) turns into a retry-against-the-same-
+        cordon alone is the only response, and the short bench
+        (``ZEN_EGRESS_CORDON_S``) turns into a retry-against-the-same-
         burned-IP loop — the 2026-11-24 outage. Silence-with-cordon remains
         correct while a healthy sibling exists, so the check is
         deliberately about the pool, not about this bucket.
@@ -1245,20 +1039,9 @@ class EgressPool:
 
         if self._usable_after(state, now) > 0:
             return
-        # Every bucket benched by a DAILY-quota verdict is equally burned: the
+        # Every bucket benched by a quota verdict is equally burned: the
         # allowance is metered per source address, so each one needs its own
         # fresh IP before the pool is healthy again.
-        #
-        # A `free_quota_burst` bench is deliberately NOT collected here. That
-        # verdict is the shared-pool throttle, whose defining property is that
-        # it clears on its own within seconds-to-minutes on the SAME address
-        # (2026-11-17: three carriers 429'd together and telecom answered 200
-        # eight seconds later). Re-dialling the ONT for it reboots the LAN to
-        # "fix" a hiccup that was already over — and since a burst hits every
-        # bucket at once, the deadlock set would be the whole pool, i.e. every
-        # ONT rebooted at the same moment. Bursts are handled by the short
-        # cordon alone; if one escalates into a real exhaustion, that bucket's
-        # reason becomes `free_quota_exhausted` and lands here naturally.
         benched = tuple(
             s.spec.name
             for s in self._states
@@ -1313,13 +1096,13 @@ class EgressPool:
         matters because acquire() deliberately falls back to cordoned
         buckets when nothing else is left (queue upstream beats inventing a
         502), so such a re-test does happen and its result must count.
-        Combined with the ZEN_QUOTA_CORDON_MAX_S cap this makes the bench
-        self-correcting: expire, re-test for free, clear on first success.
+        Combined with the short ``ZEN_EGRESS_CORDON_S`` bench this makes the
+        verdict self-correcting: expire, re-test for free, clear on the
+        first success.
 
-        Scope: IP-scoped verdicts only (quota exhaustion, soft throttle and
-        the free-tier gate). Any other cordon reason is either already
-        cleared on the rotation path or is not something a single 200
-        disproves.
+        Scope: IP-scoped verdicts only (quota exhaustion and the free-tier
+        gate). Any other cordon reason is either already cleared on the
+        rotation path or is not something a single 200 disproves.
         """
 
         if not state.cordoned(now):
@@ -1536,13 +1319,11 @@ class EgressPool:
                     )
             if ip_changed and state.egress_ip:
                 # The address itself changed (ISP re-dial, CGNAT flap): the
-                # new one starts with a clean slate for the attribution rule.
-                # Guarded on a KNOWN previous address — the first observation
-                # after process start also "changes" the IP (None -> x) but
-                # that address may be hours old and genuinely burned, so it
-                # must keep whatever standing the pool can infer for it.
+                # new one starts its own traffic count, so the ledger stays
+                # per-address. Guarded on a KNOWN previous address — the first
+                # observation after process start also "changes" the IP
+                # (None -> x) but that is not a new address.
                 state.served_on_ip = 0
-                state.egress_ip_changed_at = now
             state.egress_ip = ip
             state.egress_ip_at = str(payload.get("egress_ip_at") or "")
         # ip-matching is informational only (do not gate health)

@@ -152,37 +152,30 @@ cordon、换 IP、failover 语义与传输无关。
   一个刚失败过的腿不该再拿走用户第二个满分钟。该值只缩短不延长，0 关闭分级；
   bun 逐次覆盖 `ZEN_BUN_TTFB_MS`，httpx 路径作用于响应头阶段（正文仍归
   `STREAM_STALL_S`）。
-- **换 IP**：每桶日窗 `[08:00, 08:00+1d)` Asia/Shanghai（=UTC0）计数。**主触发是
-  token 额度** `ZEN_EGRESS_TOKEN_ROTATION`（每桶每窗口的估算 prompt tokens 之和）：
-  上游按 token 计量而非请求条数（2026-10-28 实测 166 条请求即烧穿一个 IP 的日额度，
-  约 10.3M prompt tokens），条数阈值 `ZEN_EGRESS_ROTATION` 只作为粗粒度副闸——
-  它在额度烧完后才可能到达，单独使用等于"事后补救"。两者任一命中即触发；硬 429 /
-  403 门槛绕过阈值立即触发，共用"每窗口每桶一次"去重与失败冷却
-  （`ROTATION_RETRY_COOLDOWN_S=900s`），硬 429 路径另有
-  `ZEN_EGRESS_ROTATE_MIN_INTERVAL_S=1800s` 下限防风暴。
+- **换 IP**：唯一触发是**上游 429 + `Retry-After` 落在下一次 08:00 窗口重置**
+  （`models.is_window_reset_429`，容差 ±3600s）。其它一切都只降权、不换 IP。
+  阈值类闸门（每窗口请求数 `ZEN_EGRESS_ROTATION`、估算 token
+  `ZEN_EGRESS_TOKEN_ROTATION`）**已降级为纯观测**（0.8.44）：跨过只写一行 INFO，
+  不触发动作。理由：上游不按请求条数计量（2026-10-28 实测 166 条即烧穿一个 IP
+  的日额度），token 数是我们自己的估算、上游从不回报，两个量都无法验证也无法
+  标定——用它们做闸门只会得到「每桶 14 个请求重启一次光猫」这种事故
+  （0.8.42 生产误设 30/1.2M，三桶一小时累计离线 1265 秒）。
   **没有每窗口换 IP 次数上限**（0.8.43 删除）：旧的 `MAX_ROTATIONS_PER_WINDOW=5`
   无法区分「ONT 坏了」与「上游拒绝每个地址」，一旦填满而池子又已 bench，网关
   就再也拿不到可用 IP——2026-11-25 三桶同时撞上限，只能人工强制轮换才恢复。
-  风暴约束只由上面两条冷却承担（2026-10-25 的 32/20/13 次重启事故由
-  `HARD_ROTATE_MIN_INTERVAL_S` 已经挡住）。
-  token 计量的口径：`ZenDirectAdapter` 用 `model_profile.estimate_billed_tokens()`
-  算出的**厂商计费口径** prompt tokens **戳在 Lease 上**，仅在 `ok` 释放时折叠进
-  计数（429/5xx 不消耗额度，不得计入）。**不要再用 `Applied.estimated_input`**：
-  那是 opencode 自己的 `chars/4`，比账单低约 2.7 倍且不含网关注入的 marker
-  prompt 与工具目录——0.8.41 之前的预算阈值全部建立在这个错量上（2026-11-24
-  实测：估算 104,083 vs 厂商 82,747）。
-  **阈值标定（2026-11-24 实测 166 条生产请求）**：prompt tokens p50 91,766 /
-  均值 84,597 / p90 150,982。单次换 IP 让桶离线 77–128 秒（中位 116s），所以
-  阈值必须**贵到只在日额度真要烧穿时才付**——生产取 500 请求 / 9.5M tokens。
-  曾误设为 30 / 1.2M（≈每桶 14 个请求重启一次），三桶一小时累计离线 1265 秒，
-  客户端读作「网关突然很慢」。注意 14.0M 总 prompt 里 71.5% 是 prompt cache
-  命中（10.0M），上游按哪个口径计额未公开，9.5M 是按全额 prompt tokens 取的保守值。
+  剩下的风暴闸只有两条，都在 `rotate.py`：
+  ①`ROTATION_MIN_INTERVAL_S`（默认 1800s）——**成功**换 IP 后的静默下限
+  （实测新地址落地 7 秒后又会 429，2026-11-24 16:44）；
+  ②`ROTATION_RETRY_COOLDOWN_S`（默认 900s）——**失败**后定时器重试的节奏
+  （cordon 期间没有流量，只能靠定时器）。
+  池子全灭时（`on_deadlock`）绕过 ①：恢复比防风暴重要，且「每桶同时只有一个
+  换 IP 任务」已经能防死循环。
   编排：标记 rotating（选桶跳过、在途自然收尾）→ `POST {agent}/rotate` →
   轮询 `/healthz` 等 IP **变化**（落在 `expect_prefix` 内只作审计，不符时记
-  `prefix_mismatch`，不再判失败）→ 清 cordon、计数归零。**`POST` 传输失败不等于
-  最终失败**：命令可能已送达或 ONT 自行重拨，照常轮询到 deadline，观测到合法新
-  IP 即成功；明确 HTTP 拒绝、或 IP 在 deadline 内未变，才是失败。
-  计数快照落 `ZEN_EGRESS_COUNTS_PATH`（`/data` 卷），跨重启存活。
+  `prefix_mismatch`，不再判失败）→ 清 cordon、`served_on_ip` 归零。
+  **`POST` 传输失败不等于最终失败**：命令可能已送达或 ONT 自行重拨，照常轮询到
+  deadline，观测到合法新 IP 即成功；明确 HTTP 拒绝、或 IP 在 deadline 内未变，
+  才是失败。计数快照落 `ZEN_EGRESS_COUNTS_PATH`（`/data` 卷），跨重启存活。
 - **命运共同体（device 分组，0.8.42 起）**：`EgressSpec.device` 默认取 agent URL 的
   **主机名、忽略端口**（`ZEN_EGRESS_DEVICES` 可覆盖）。同一台机器上的两个桶是
   两条上行，重启任一光猫都会把两个 agent 一起踢下线。2026-11-24 实测 6 次轮换：
@@ -190,20 +183,17 @@ cordon、换 IP、failover 语义与传输无关。
   波及邻居。`mark_rotating` 因此按设备成组标记，轮换期间邻居的探针失败
   （`probe_failed_during_rotation`）不判成自身故障。此前每次轮换白丢 2/3 个运营商
   桶约 80–100 秒——这是「慢」的第二个来源。
-- **429 判据（0.8.43，owner 规则）**：只有 `Retry-After > 3600s`（指向次日
-  08:00 窗口重置）才判日配额。实测前提：182 条 429 中 180 条带该时间戳，但同一
-  桶在判决后**同一地址**再度 200 的间隔最短只有 1/4/8 秒（n=63，中位 611s）——
-  上游声明的 8.5 小时不可信，所以 cordon 仍受 `ZEN_QUOTA_CORDON_MAX_S` 封顶，
-  任意一次 200 立即解除。**不存在的 header 不再算日配额**（0.8.42 及更早把它
-  当耗尽，一次在途丢头就能换来整日 bench）。
-- **硬 429 的归因前置（0.8.42 起）**：日配额判决之前先做两道排除，命中则判
-  `free_quota_burst`（45s 静默）而非 600s 日配额，也不重启光猫：
-  ①`len(peers) >= 2`——同一窗口内 ≥2 个桶硬 429 是共享池阵发；
-  ②`fresh_address()`——该地址**已知**、池子**亲眼见过它被签发**、且**零成功请求**。
-  一个零成功请求的地址不可能烧穿按 IP/UTC 日的额度（2026-11-24 08:06:42：cc9
-  换到新地址 22 秒后首个请求就硬 429，却被判日配额并再重启一次）。
-  同 IP 重拨回来不算新地址。两者仍在 `QUOTA_BURST_ESCALATE_AFTER` 次后升级——
-  否则桶会每 45 秒重试同一地址永不换 IP（活锁）。
+- **429 判据（0.8.44，owner 规则，唯一一条）**：上游 429 只分两种——
+  ①`Retry-After` 落在下一次 08:00 Asia/Shanghai（±1h）→ 该地址额度真的用完，
+  cordon `ZEN_EGRESS_CORDON_S` 并让设备侧换 IP；
+  ②其余一切（无 header、header 很短、header 指向别处）→ 瞬时限额，只降权几秒，
+  重试走**同一地址**，不 cordon、不换 IP。
+  实测：199 条带时间戳的生产 429 全部落在 08:00–08:58 CST，另 2 条无 header；
+  且同一地址在「日配额」判决后 1s/4s/8s 就又 200，所以连 ① 的 bench 也是短的
+  （`ZEN_EGRESS_CORDON_S=300`，任意一次 200 立即解除），不 bench 到 08:00。
+  被删掉的三层「第二猜测」——共享池阵发判别（`free_quota_burst`）、新地址豁免
+  （`fresh_address()`）、请求/token 闸门——都是对 header 已经明说的事实再猜一次，
+  每一个都单独造成过事故。
 - **流看门狗**：`STREAM_STALL_S`（上游静默）与 `CLIENT_STALL_S`（客户端写被
   背压阻塞）默认 60s；超时合成 `finish_reason:"length"` + `[DONE]` 优雅收尾，
   并按结局释放租约（`stalled`/`interrupted` 记失败，3 连败 cordon；`cut` 与

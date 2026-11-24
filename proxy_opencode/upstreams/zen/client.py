@@ -564,10 +564,11 @@ class ZenDirectAdapter:
         if status == 429:
             hard_after = retry_after_seconds(headers)
             # 0.8.23: the Retry-After no longer graduates into any relay
-            # hint. The pool's own per-bucket cordon (capped by
-            # ZEN_QUOTA_CORDON_MAX_S) is the only consumer of the verdict;
-            # the failover hold stays flat so the chain always re-probes
-            # the primary after ZEN_FALLBACK_HOLD_S.
+            # hint. The pool decides on it alone (egress/models.py:
+            # is_window_reset_429 — only a header naming the next 08:00
+            # reset benches the bucket and asks for a new IP); the failover
+            # hold stays flat so the chain always re-probes the primary
+            # after ZEN_FALLBACK_HOLD_S.
             await self._release(
                 lease,
                 ok=False,

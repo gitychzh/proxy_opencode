@@ -31,16 +31,21 @@ def build_parser() -> argparse.ArgumentParser:
     # parser with SUPPRESS defaults keeps the top-level values intact when the
     # sub-level flag is absent, so `--config X status` and `status --config X`
     # behave identically.
+    #
+    # No `%(default)s` in these help strings: a SUPPRESS default has no
+    # "default" entry in the format dict, and since Python 3.14 argparse
+    # raises ValueError("badly formed help string") instead of silently
+    # rendering "SUPPRESS" (found 2026-11-25 — the CLI would not start at all).
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
         "--config",
         action="store",
         default=argparse.SUPPRESS,
-        help="path to the JSON config file (default: %(default)s)",
+        help="path to the JSON config file (also accepted before the subcommand)",
     )
     common.add_argument(
         "--log-level", action="store", default=argparse.SUPPRESS,
-        help="log level (default: %(default)s)",
+        help="log level (also accepted before the subcommand)",
     )
 
     parser = argparse.ArgumentParser(

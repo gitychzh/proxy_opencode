@@ -5,6 +5,59 @@
 
 ## [Unreleased]
 
+### Changed — 429 只剩一条规则，闸门全部删除（0.8.44，2026-11-25）
+
+用户要求「代码再次精简，把计算 token 与请求次数的判断闸门也取消，只做日志记录
+即可……改成获取到的上游发来的内容里如果有 429 和距离 8:00 的时间戳，两者都存在
+的时候再触发换 IP」。0.8.43 已经把「每窗口 5 次换 IP」删掉，这次把剩下的三层
+「第二猜测」一并删除——它们都在对 `Retry-After` 已经明说的事实再猜一次。
+
+**唯一的 429 规则**（`egress/models.py:is_window_reset_429`）：
+`Retry-After` 落在下一次 08:00 Asia/Shanghai（±1h 容差）→ 真配额，cordon
+`ZEN_EGRESS_CORDON_S` 并让设备侧换 IP；其余一切 429（无 header / 短 header /
+指向别处）→ 瞬时限额，只降权几秒、重试**同一地址**，不 cordon、不换 IP。
+依据：199 条带时间戳的生产 429 全部落在 08:00–08:58 CST，另 2 条无 header；
+同一地址在「日配额」判决后 1s/4s/8s 就又 200。
+
+**删除的东西**
+
+1. **请求数 / token 闸门**。`EgressCounters` 不再有 `hard_quota`、
+   `should_rotate_on_429`、`should_rotate_on_free_tier`、`triggered`、
+   `hard_rotate_min_interval_s`；`record()` 跨过预算只写一行 INFO
+   （`egress window budget crossed (observation only)`），绝不轮换。理由：上游
+   不按请求条数计量（2026-10-28 实测 166 条即烧穿一个 IP 的日额度），token 数
+   又是我们自己的估算、上游从不回报——两个量都无法验证也无法标定，用它们做
+   闸门只会得到 0.8.42 那种「每桶 14 个请求重启一次光猫」的事故。
+   `ZEN_EGRESS_ROTATION` / `ZEN_EGRESS_TOKEN_ROTATION` 保留但**只剩日志作用**；
+   `/admin/egresses` 的 `counters` 块不再输出 `threshold` / `token_budget`。
+2. **共享池阵发判别** `free_quota_burst`（0.8.34 引入）与 `cordon_shortened`
+   事件。多桶同时 429 只说明多个地址同时用完，处置本来就一样；给它单独发明一种
+   45s 判决只是把真实的换 IP 需求推迟。
+3. **新地址豁免** `fresh_address()` / `egress_ip_changed_at` /
+   `burst_verdicts`（0.8.42 引入）。`served_on_ip` 保留，但只作账本归因
+   （cordon 行里的 `served_on_ip`），不再参与任何判断。
+4. **配置项** `ZEN_ROTATE_ON_HARD_429`、`ZEN_QUOTA_CORDON_MAX_S`、
+   `ZEN_QUOTA_BURST_WINDOW_S`、`ZEN_QUOTA_BURST_CORDON_S`
+   （字段、env 解析、启动告警全部删除）。
+
+**保留的两个风暴闸**（都在 `egress/rotate.py`，语义按结果分开）：
+`ROTATION_MIN_INTERVAL_S`（默认 1800s）——**成功**换 IP 后的静默下限（实测新地址
+落地 7 秒后又 429，2026-11-24 16:44）；`ROTATION_RETRY_COOLDOWN_S`（默认 900s）
+——**失败**后的定时器重试节奏。二者合并为一个判据 `_dial_too_fresh()`：
+`request_rotation(paced=True)` 走它，`paced=False`（`on_deadlock` 的池子全灭
+刷新、以及定时器重试本身）绕过它。**仍然没有每窗口次数上限。**
+
+**顺带修掉**：`egress-agent` 的 CLI 在 Python 3.14 上**完全无法启动**——
+`--config`/`--log-level` 用 `default=argparse.SUPPRESS` 却在 help 里写
+`%(default)s`，3.14 起 argparse 对缺失的 `default` 键抛
+`ValueError: badly formed help string`（此前静默渲染成 `SUPPRESS`）。8 个 CLI
+测试因此一直红着。help 文案改成不带 `%(default)s`。
+
+**文档同步**：AGENTS.md「429 归因红线」（新增 2026-11-25 定稿段，旧段标注已被
+覆盖）、ARCHITECTURE §出口池、OPERATIONS §4.1/§4.2.1、EGRESS_OBSERVABILITY 事件
+表、`deploy/ecs/env.example`。新增/重写回归覆盖两条判据的两侧、闸门只观测不轮换、
+两个风暴闸的边界、以及池子全灭绕过静默下限。
+
 ### Fixed — 429 判决与轮换配额把池子锁死，网关彻底不可用（0.8.43，2026-11-25）
 
 用户报 `all free-tier egress buckets are unusable`，同一批 IP 上官方 OpenCode

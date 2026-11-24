@@ -73,8 +73,8 @@ curl -s http://127.0.0.1:10002/admin/egresses \
   -H "Authorization: Bearer <ADMIN_KEY>" | python3 -m json.tool
 ```
 
-**手动换一次 IP**（仅限配置了光猫的桶；自动触发走 `ZEN_EGRESS_ROTATION` 阈值 /
-硬 429，共用同一编排）：
+**手动换一次 IP**（仅限配置了光猫的桶；自动触发只有一条规则：429 的
+`Retry-After` 指向下一次 08:00 窗口重置，共用同一编排）：
 
 ```bash
 curl -s -X POST http://127.0.0.1:10002/admin/egresses/owin10-mobile/rotate \

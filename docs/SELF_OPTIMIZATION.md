@@ -96,11 +96,11 @@
 | `head_deadline_absorbed` | 同上比例，但窗口内有请求内 `egress failover` | info | **不要**调大 `ZEN_TTFB_S`（只会让死桶多占更久）；查吃满期限的那个桶 |
 | `pre_byte_slow` | 首字节前耗时 p95 > 20s | info | 对比 `ZEN_FALLBACK_PRIMARY_TIMEOUT_S`；这段看门狗看不见 |
 | `rotation_not_landing` | 有 IP 相关 cordon 且 `rotation_failed > 0` | warning | 核对 ONT 配置/prefix 与 agent `/rotate` |
-| `quota_burn_no_rotation` | 有 `free_quota_exhausted` 但无成功换 IP | info | 确认 `ZEN_EGRESS_ROTATION` 已配（阈值可在烧穿前主动换） |
+| `quota_burn_no_rotation` | 有 `free_quota_exhausted` 但无成功换 IP | info | 确认 `ZEN_EGRESS_ROTATION` 列出了该桶（它决定「这个桶有没有换 IP 通道」，数值本身只写日志） |
 | `no_events` / `no_traffic` | 账本 0 条 / 请求 0 条 | info | 开启事件账本 / 先跑一轮真实流量 |
 | `fallback_model_drift` | 兜底实际模型 ≠ `--fallback-model` | info | 核对 `ZEN_FALLBACK_DEFAULT_MODEL` / `ZEN_FALLBACK_MODEL_MAP` |
 | `egress_probe_flapping` | 单桶 `probe_failed` 跃迁 ≥ 12/窗口 | warning | 设备侧上行/隧道（`agent not ready`、`ConnectTimeout`），**不要**放宽探针容忍度掩盖它 |
-| `quota_cordons_high` | `free_quota_exhausted` cordon ≥ 10/窗口 | info | 先做三变量消融，再评估 `ZEN_EGRESS_ROTATION` 阈值；**不得**仅凭 429 下调 |
+| `quota_cordons_high` | `free_quota_exhausted` cordon ≥ 10/窗口 | info | 看 `rotation_*` 事件是否都在失败（ISP 重发同地址 / agent 不可达）；**不得**仅凭 429 下调任何闸门 |
 
 `probe_failed` 的计数口径是**健康→不健康的状态跃迁**（`egress/pool.py` 每次跃迁只写
 一行，持续宕机不重复记），所以高计数＝反复抖动、长期宕机只留 1 条：这条区分是
@@ -170,7 +170,7 @@ ZEN_FALLBACK_FIRST_CHUNK_TIMEOUT_S=30
 
 | 级别 | 范围 | 谁做 | 门禁 |
 |---|---|---|---|
-| **T0 自动应用** | `.env` 调参（`ZEN_TTFB_S`、`STREAM_STALL_S`、`ZEN_EGRESS_ROTATION`、`ZEN_FALLBACK_*`）、日志字段白名单、文档 | WorkBuddy 直接改 + 重启容器 | 改后必须跑一轮真实流量验证 |
+| **T0 自动应用** | `.env` 调参（`ZEN_TTFB_S`、`STREAM_STALL_S`、`ZEN_EGRESS_ROTATE_MIN_INTERVAL_S`、`ZEN_FALLBACK_*`）、日志字段白名单、文档 | WorkBuddy 直接改 + 重启容器 | 改后必须跑一轮真实流量验证 |
 | **T1 改码** | `insights/` 规则、转换器、路由、测试 | WorkBuddy 改 + 跑全部门禁 | `pytest tests/` + `ruff check proxy_opencode tests scripts` + `mypy proxy_opencode`（+ egress-agent 侧三项） |
 | **T2 只报告** | 协议常量（session 编码、UA、prompt 资产）、熔断语义、出口池判据、任何会改变对外契约的项 | 只写报告，等人决策 | 需 §7 的完整流量验证 |
 
