@@ -53,10 +53,13 @@
   opencode 客户端渲染不出调节项，也不会下发改动档位的字段，模型按自身上限推理。
   对照：同目录下 `deepseek-v4.1-flash-free` / `glm-5.3-flash-free` 声明了
   `effort: ["low","high","max"]`，那些模型客户端才有调节项。
-- 因此网关在 `ZEN_REASONING_POLICY=max`（默认）下**丢弃**客户端送来的
+- ~~因此网关在 `ZEN_REASONING_POLICY=max`（默认）下**丢弃**客户端送来的
   `reasoning_effort` / `thinking` / `reasoning` / `include_reasoning` /
-  `budget_tokens`：转发一个不存在的开关，等于对客户端撒谎，还可能被上游当成
-  降低强度的指令。被丢弃的只是字段**名字**，值不进日志。
+  `budget_tokens`~~ —— **2026-11-23 起默认改为 `client`：原样透传。** 实测
+  上游并不校验档位是否在目录声明内（`hy4-flash-free` 的 `low`/`medium`、
+  `big-pickle` 的 `low` 全部 200），所以网关丢弃字段属于私自改客户端参数，
+  违反「1:1 反代、不改原有参数」。`max`/`off` 仍保留供诊断，生产不用。
+  仍只记字段**名字**，值不进日志。
 
 ## 3. 压缩点（222K，按实测窗口算）
 
@@ -75,37 +78,53 @@ ceiling = window - reserve                       // 221835
 网关不自己压缩对话（那是客户端的事，服务端替客户端改写历史会破坏 prompt 缓存
 与工具调用配对）。网关做的是同一件事的另一半：**在输入上限处给出上游同款的拒绝**。
 
-## 4. 上下文守卫
+## 4. 上下文守卫（默认关闭）
 
-`ZEN_CONTEXT_GUARD=1`（默认）时，请求在**发出去之前**按同一个估算器量一遍
-（含注入的 marker prompt 与内置工具 schema——它们是真 token，实测固定开销约 5,141）：
+> **2026-11-23 起：网关不做任何入站限制。** 最大上下文、自动压缩、最大输入、
+> 输出预算这些都属于 **agent**（opencode 自己按模型目录算 `calculateCeiling` /
+> `outputLimit`），网关只做透传。曾经的本地拒绝都建立在一个错误常量上，见 §4.1。
 
-| 估算值 | 网关行为 |
-|---|---|
-| ≤ 输入上限 | 正常转发 |
-| > 输入上限（big-pickle 261000） | 本地 400，`code=context_length_exceeded`，消息里写明三个数 |
+`ZEN_CONTEXT_GUARD=0`（默认）：请求原样转发，网关不按 token 或字符数拒绝任何
+prompt。设为 `1` 才恢复本地拒绝（保留给 `scripts/probe_model_context.py` 这类
+探针）：估算超过模型输入上限时本地 400，`code=context_length_exceeded`，形状与
+上游一致（opencode 靠这个 code 触发 overflow 压缩）。`ZEN_CONTEXT_INPUT=N`
+只在守卫打开时改写上限。
 
-为什么不直接透传给上游：上游同样会拒，但要等一整轮；更要紧的是免费额度——
-本地拒绝**不消耗配额**，也不占用出口桶。错误形状保持 OpenAI 标准，因为
-opencode 正是靠这个形状识别「context too long」并启动压缩（`reason: "overflow"`），
-换成网关自定义形状会让它把同一个超长请求再发一次。
+### 4.1 为什么撤掉「字符门」
 
-`ZEN_CONTEXT_INPUT=N` 可临时改写上限（0 = 用模型目录值），只用于实验。
+旧代码对四个免费 id 强制 `round(chars * 0.33966) <= 32000` 的 94,200 字符上限，
+拒绝文案里写「at most 32000 prompt tokens are accepted」。这个 32000 是从
+2026-11-17/18 一次二分（92,675 字符过、94,442 字符拒）反推出来的，探针都是
+高密度内容。
+
+**推翻它的证据来自厂商自己的客户端**（这是最硬的一手数据，不经过我们的网关）：
+opencode 桌面版用内置 `opencode` provider 跑 `deepseek-v4.1-flash-free`
+（会话 `ses_e0d3252b…`，359 条消息），`session_message.tokens` 逐轮记录显示
+上下文一路涨到 **169,767 prompt tokens**（≈90 轮全部 200），随后在
+169,767 → 19,432 之间发生自动压缩。200,000 窗口 × 85% = 170,000 正是
+opencode 的 `calculateCeiling` 压缩点。
+
+对照我们网关：同一模型的 241,531 字符请求被判成「about 82038 prompt tokens」并
+以「at most 32000」拒绝。上游实际分词密度也能侧面印证 0.33966 高估——一条
+130,701 字符的请求上游只记 **17,760** prompt tokens（≈7.4 字符/token）。
+
+结论：**32000 这道门不是上游的限制**，客户端能跑到 170K tokens。限额
+（窗口、压缩点、最大输入、输出预算）全部归 **agent**，网关只做透传。
+
+`GATE_PROMPT_TOKENS` / `GATE_CHARS_RATIO` / `GATE_PROMPT_CHARS` 常量保留在
+`model_profile.py` 里作为历史与探针参数，**任何 profile 的 `prompt_chars` 必须为
+0**（`test_the_character_gate_is_retired_from_every_profile` 守着这一点）。
+
+> 排障提示：往上游发大 prompt 做边界实验时，**必须确认响应 `model` 字段是
+> 不带 `-free` 的裸 id 且 `metadata.adapter=zen-direct`**——否则就是兜底链
+> `proxy_ms` 接的，那个 200 与 Zen 的接受度无关（2026-11-23 踩过）。
 
 ## 5. 输出预算
 
-`outputLimit`：
-
-```
-requested = min(limit.output || 32000, 256000)
-room      = context - measured - ceil(estimate * 1.15)
-budget    = min(requested, max(1024, room))
-```
-
-`ZEN_OUTPUT_BUDGET=mirror`（默认）：客户端没给 `max_tokens` 就补上预算，给多了
-就压到窗口余量（只记一条 info，写明估算输入与控制后的值）。`clamp` = 只压不补；
-`off` = 不动客户端字段。字段选择与客户端一致：存在 `max_completion_tokens` 就
-用它，否则用 `max_tokens`。
+`ZEN_OUTPUT_BUDGET=off`（默认）：不动客户端的 `max_tokens` /
+`max_completion_tokens`。`mirror` = 没给就补、给多了压到窗口余量；`clamp` = 只压不补。
+`outputLimit` 的公式（`requested = min(limit.output || 32000, 256000)` 等）保留给
+`mirror` / `clamp` 两个非默认模式。
 
 ## 6. 目录暴露
 
@@ -172,10 +191,10 @@ iceman-free 特殊：`reasoning: true` 但**没有** interleaved 字段（流式
   2026-11-14 用本机网关 `PAYLOAD_DUMP_DIR` 对 DSH 做了零成本取证
   （伪模型 id → dump 在模型解析前落盘，不打上游）：DSH 线上发的就是
   `reasoning_effort`，与 `policy.py` 的 `CONTROL_FIELDS` 一致，无需别名。
-- `ZEN_REASONING_POLICY=max`（默认）下，`reasoning_effort` 仅当模型档案
-  声明了 efforts 且取值在列内才透传；其余控制字段（`thinking`/`reasoning`/
-  `include_reasoning`/`budget_tokens`）一律丢弃，只记字段名。`client`=
-  原样透传（legacy），`off`=全丢弃。
+- **默认 `ZEN_REASONING_POLICY=client`（2026-11-23 起）：所有控制字段原样
+  透传，网关不判断档位是否在目录里。** 旧默认 `max` 仅在模型档案声明了
+  efforts 且取值在列内才透传、其余丢弃——那是网关替客户端改参数，已降级为
+  诊断选项。`off`=全丢弃。
 - 实测（effort 扫描，512-token 探针，全部 200）：glm-5.3-flash-free 的
   reasoning delta 长度随档位变化（low 74 / high 39 / max 241 字符——小样本
   随机性明显，但档位字段被上游接受）；minimax 五档全 200；
@@ -183,10 +202,16 @@ iceman-free 特殊：`reasoning: true` 但**没有** interleaved 字段（流式
   （后端把它并进 content 或剥离，与 `interleaved.reasoning_content` 声明
   不符，是上游池行为，不是网关问题）。
 - 探针工具：`scripts/probe_model_context.py --effort-sweep`（本地网关
-  `ZEN_CONTEXT_GUARD=0 ZEN_REASONING_POLICY=client` 下运行；每个 200 都烧
-  探测 IP 的当日额度，阶梯故意保守）。
+  `ZEN_CONTEXT_GUARD=0` 下运行，`ZEN_REASONING_POLICY` 默认已是 `client`；
+  每个 200 都烧探测 IP 的当日额度，阶梯故意保守）。
 
-## 11. 免费层「估算器门」：32000 prompt tokens 才是单请求真顶（2026-11-16 实测）
+## 11. 免费层「估算器门」（2026-11-16 当时的结论；**已于 2026-11-23 作废**，见 §4.1）
+
+> ⚠️ **本节结论已作废。** 2026-11-23 用厂商自带 opencode 客户端实测：同一模型
+> 的上下文跑到 **169,767 prompt tokens** 仍 200（随后在 ~170K 自动压缩），
+> 而本节声称的「单请求 32000 prompt tokens 硬顶」对当时的探针成立、对现在的
+> 客户端流量不成立。网关已停止按此门拒绝请求（§4）。本节仅保留为当时的实测
+> 记录，**不得据它给客户端设阈值**。真正该配的压缩点见 §4 / §7。
 
 **这是本项目此前未记录的一道门**，比模型窗口更早生效，必须与 §9 的
 「保证值」区分开看。

@@ -22,17 +22,15 @@ from proxy_opencode.model_profile import (
 )
 
 
-def test_big_pickle_limits_match_the_live_upstream_not_the_stale_snapshot():
-    # models-dev/snapshot.txt ships {context 200000, input 160000, output 32000},
-    # but the live upstream enforces 262139 and rejects past it with
-    # "Input token count (N) exceeds the model's maximum context length of
-    #  (262139), no tokens left for generation" (measured 2026-10-29).
-    # The provider's live numbers win: this module's contract is to mirror the
-    # provider, and the snapshot is demonstrably stale.
+def test_big_pickle_limits_match_the_published_catalogue():
+    # 2026-11-23 anonymous catalogue: {context 200000, input 160000,
+    # output 32000}. The earlier 262,139/261,000 came from one live probe of a
+    # heterogeneous pool; opencode computes its compaction ceiling from the
+    # catalogue, so the catalogue is what we mirror.
     prof = profile("big-pickle")
     assert prof is not None
-    assert prof.limits.context == 262_139
-    assert prof.limits.input == 261_000
+    assert prof.limits.context == 200_000
+    assert prof.limits.input == 160_000
     assert prof.limits.output == 32_000
     # A prompt at the guard limit must still leave room for the 1024-token
     # output floor, otherwise the upstream rejects prompt+max_tokens.
@@ -128,16 +126,16 @@ def test_table_covers_every_free_id_in_the_catalogue():
         "big-pickle",
         "mimo-v2.6-flash-free",
         "deepseek-v4.1-flash-free",
-        "glm-5.3-flash-free",
-        "longcat-2.5-free",
         "iceman-free",
-        "inkling-2-small-free",
         "beam-free",
         "flint-40b-free",
         "nemotron-3.5-super-vl-free",
         "nemotron-3.5-lightning-free",
-        "minimax-m3.1-flash-free",  # delisted upstream, retained for in-flight clients
         "hy4-flash-free",
+        # added by the 2026-11-23 catalogue
+        "tidepool-alpha-free",
+        "qwen4-max-free",
+        "jev-1.13-free",
     }
     assert set(profiles()) == expected
 
@@ -167,17 +165,37 @@ def test_delisted_model_profile_is_not_kept():
     assert profile("muse-spark-1.3-contributor-free") is None
 
 
-def test_minimax_publishes_the_one_million_window_and_effort_ladder():
-    # models.dev 2026-11-14: context 1,000,000 / output 512,000, efforts
-    # [low, medium, high, xhigh, max]. Live 2026-11-14: exactly 1,000,000
-    # prompt tokens accepted, 1,080,000 rejected ("context window exceeds
-    # limit" — the vendor's own message).
-    prof = profile("minimax-m3.1-flash-free")
-    assert prof is not None
-    assert prof.limits.context == 1_000_000
-    assert prof.limits.output == 512_000
-    assert prof.capabilities.efforts == ("low", "medium", "high", "xhigh", "max")
-    assert prof.capabilities.attachment is True
+def test_the_2026_11_23_catalogue_additions_are_transcribed_verbatim():
+    # Anonymous catalogue re-read 2026-11-23. glm/minimax/longcat/inkling left
+    # the free list the same day (their profiles are gone); tidepool, qwen4
+    # and jev-1.13 entered it.
+    tidepool = profile("tidepool-alpha-free")
+    assert tidepool is not None
+    assert (tidepool.limits.context, tidepool.limits.output) == (1_048_576, 131_072)
+
+    qwen = profile("qwen4-max-free")
+    assert qwen is not None
+    assert (qwen.limits.context, qwen.limits.output) == (1_000_000, 262_144)
+    assert qwen.capabilities.attachment is True
+
+    jev = profile("jev-1.13-free")
+    assert jev is not None
+    # 64k window; the catalogue publishes no output limit, so the CLI's 32k
+    # fallback applies.
+    assert jev.limits.context == 64_000
+    assert jev.limits.output == 32_000
+
+
+def test_delisted_free_ids_have_no_profile():
+    # The 2026-11-23 catalogue no longer lists these; a profile for a dead id
+    # advertises limits nothing enforces.
+    for gone in (
+        "glm-5.3-flash-free",
+        "minimax-m3.1-flash-free",
+        "longcat-2.5-free",
+        "inkling-2-small-free",
+    ):
+        assert profile(gone) is None
 
 
 def test_iceman_publishes_no_streamed_reasoning_field_and_no_temperature():
@@ -191,21 +209,12 @@ def test_iceman_publishes_no_streamed_reasoning_field_and_no_temperature():
     assert prof.capabilities.efforts == ()
 
 
-def test_longcat_publishes_no_temperature_control():
-    prof = profile("longcat-2.5-free")
-    assert prof is not None
-    assert prof.capabilities.temperature is False
-    # reasoning has a toggle upstream but no strength ladder.
-    assert prof.capabilities.efforts == ()
-
-
 def test_models_supporting_thinking_off_declare_none():
-    # inkling-2-small / nemotron-3.5-super-vl publish "none": the client may
-    # switch thinking OFF, so the gateway must forward that level too.
-    for mid in ("inkling-2-small-free", "nemotron-3.5-super-vl-free"):
-        prof = profile(mid)
-        assert prof is not None
-        assert "none" in prof.capabilities.efforts
+    # nemotron-3.5-super-vl publishes "none": the client may switch thinking
+    # OFF, so the gateway must forward that level too.
+    prof = profile("nemotron-3.5-super-vl-free")
+    assert prof is not None
+    assert "none" in prof.capabilities.efforts
 
 
 @pytest.mark.parametrize("model_id", sorted(profiles()))

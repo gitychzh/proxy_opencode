@@ -52,8 +52,9 @@ Select-String -Path "$HOME\.workbuddy\logs\main.log" -Pattern "CustomModelsProdu
 
 **思考强度没有开关**：`big-pickle` 的目录条目只声明 `reasoning: {supported:
 true}`，没有 `effort` 列表，opencode 本体因此不提供调节项。桌面版若把
-`reasoning_effort` 塞进请求，网关会丢弃该字段（`ZEN_REASONING_POLICY=max`）并
-记一条 `thinking controls dropped`，模型按自身上限推理——这是对齐，不是降级。
+`reasoning_effort` 塞进请求，网关**原样转发**（2026-11-23 起
+`ZEN_REASONING_POLICY` 默认 `client`；实测上游接受目录未声明的档位），
+不改客户端参数，也不伪造开关。
 
 ### 2.1 兜底链（单 IP 部署的必需品，2026-10-28 实测事故）
 
