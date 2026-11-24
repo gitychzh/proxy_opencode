@@ -72,6 +72,10 @@ FIELDS = (
     # buckets benched by a per-IP verdict, so the line says which devices
     # the rotation driver was asked to re-dial. Egress names only.
     "benched",
+    # Hard-429-on-a-fresh-address attribution (egress/pool.release): which
+    # buckets hard-429'd inside the burst window alongside this one. Egress
+    # names only — same surface as "benched".
+    "peers",
     # Backup-chain failover provenance (routes/_pipeline.fallback_log_fields):
     # without these the per-request log line loses the only evidence that a
     # turn was served by proxy_ms instead of the primary chain.

@@ -15,7 +15,8 @@ advertised floor with the measurement recorded (big-pickle, below).
   estimator both sides use.
 * ``packages/core/src/session/compaction.ts`` — auto-compaction ceiling:
   ``(limit.input || limit.context) - max(15% of window, 16k)``; big-pickle
-  therefore compacts at ``160000 - 24000 = 136000`` tokens. A provider
+  (catalogue 2026-11-23: context 200k / input 160k) therefore compacts at
+  ``160000 - 24000 = 136000`` tokens. A provider
   "context too long" rejection also starts a compaction (``reason:
   "overflow"``), which is why :class:`~proxy_opencode.errors.ContextOverflow`
   must keep the OpenAI ``context_length_exceeded`` shape.
@@ -35,16 +36,30 @@ from typing import Any, Iterable, Mapping
 
 # opencode: packages/core/src/util/token.ts
 CHARS_PER_TOKEN = 4
-# Free-tier prompt gate, measured 2026-11-17 and re-verified 2026-11-18 on the
-# same 92,675/94,442-char bisection across four ids: the vendor answers 400
-# with "at most 32000 prompt tokens are accepted ... about <n> prompt tokens"
-# where `n = round(chars * 0.33966)`. The gate is content-agnostic (CJK, Latin
-# and code all bill the same per character), which is why the character
-# ceiling — not any token count — is the binding limit for these ids.
+# Free-tier prompt gate — HISTORICAL CONSTANT, DO NOT ENFORCE (2026-11-23).
+#
+# It was fitted from a 2026-11-17/18 bisection on four free ids (92,675 chars
+# accepted, 94,442 refused) as ``round(chars * 0.33966) <= 32000``.
+#
+# That model of the vendor no longer holds. Evidence that it is wrong *today*
+# comes from the vendor's own client, not from our probes: an opencode session
+# on the built-in ``opencode`` provider with ``deepseek-v4.1-flash-free`` ran
+# its context up to **169,767 prompt tokens** across ~90 turns (all 200), then
+# compacted at that point (200,000 context − 15 % reserve). Meanwhile this
+# constant makes the gateway answer a 241,531-char request with "at most 32000
+# prompt tokens are accepted" — a sentence the upstream contradicts 5x over.
+#
+# The char→token ratio is also content-dependent: a 130,701-char request billed
+# 17,760 prompt tokens upstream (≈7.4 chars/token), so the 0.33966 ratio
+# overstates tokens for ordinary text by roughly 2.7x on top of the bogus cap.
+#
+# Keep these for ``scripts/probe_model_context.py`` and for reading old logs.
+# No profile may set ``prompt_chars`` (see
+# ``test_the_character_gate_is_retired_from_every_profile``). Size limits —
+# context window, compaction point, max input — belong to the agent.
 GATE_PROMPT_TOKENS = 32_000
 GATE_CHARS_RATIO = 0.33966
-#: Largest prompt the gate admits: 94,211 chars; the 94,442-char probe was
-#: rejected and the 92,675-char probe accepted, so 94,200 is the measured edge.
+#: Largest prompt the *old* extrapolated gate admitted: 94,200 characters.
 GATE_PROMPT_CHARS = 94_200
 # opencode: session/compaction.ts — reserve below the input limit before compacting.
 RESERVE_SHARE = 0.15
@@ -155,24 +170,24 @@ class ModelProfile:
 # draw; the measured ceilings below document what the pool sometimes gives.
 # --------------------------------------------------------------------------
 _PROFILES: dict[str, ModelProfile] = {
-    # LIMITS RE-MEASURED LIVE — the shipped catalogue is stale for this id:
-    #   * models.dev / the 1.19.5 snapshot say {context 200000, input
-    #     160000, output 32000}. Both context numbers are too small.
-    #   * 2026-10-29: every rejection cites "maximum context length of
-    #     (262139)"; binding rule prompt + max_tokens ≤ 262,139. Above it the
-    #     pool is a lottery (see module note). Floor: 262,139.
-    #   * 2026-11-14 (home IP): 222,818 / 262,139 / 283,110 / 325,576 /
-    #     368,043 prompt tokens — all 200. The pool keeps serving
-    #     large-window backends; the floor stays 262,139.
+    # Catalogue limits, not pool-probe highs. An earlier revision mirrored a
+    # single live probe (262,139) because the pool sometimes serves larger
+    # backends; the agent, however, computes its compaction point from the
+    # catalogue, and a gateway advertising more than the catalogue invites a
+    # request the client thinks it has room for. Keep these equal to what
+    # opencode sees (== what the anonymous catalogue publishes).
     # Verified live 2026-10-27: reasoning supported with no effort options —
     # the CLI exposes no thinking-strength switch for it, so neither do we.
     "big-pickle": ModelProfile(
         id="big-pickle",
+        # 2026-11-23 anonymous catalogue: context 200000 / input 160000 /
+        # output 32000. The old 262,139/261,000 came from a live probe of a
+        # heterogeneous pool, not from the catalogue; the catalogue is what
+        # opencode computes its compaction ceiling from, so it wins.
         limits=Limits(
-            context=262_139,
-            input=261_000,
+            context=200_000,
+            input=160_000,
             output=32_000,
-            prompt_chars=GATE_PROMPT_CHARS,
         ),
         capabilities=Capabilities(
             tools=True,
@@ -188,28 +203,11 @@ _PROFILES: dict[str, ModelProfile] = {
     # tokens all 200, no rejection (soft edge, heterogeneous pool).
     "deepseek-v4.1-flash-free": ModelProfile(
         id="deepseek-v4.1-flash-free",
-        limits=Limits(context=200_000, output=32_000, prompt_chars=GATE_PROMPT_CHARS),
+        limits=Limits(context=200_000, output=32_000),
         capabilities=Capabilities(reasoning=True, efforts=("low", "high", "max")),
     ),
     # 2026-11-14: declared 200000; live 280,511 prompt tokens accepted 5/5,
     # no rejection (soft edge, heterogeneous pool).
-    "glm-5.3-flash-free": ModelProfile(
-        id="glm-5.3-flash-free",
-        limits=Limits(context=200_000, output=32_000, prompt_chars=GATE_PROMPT_CHARS),
-        capabilities=Capabilities(reasoning=True, efforts=("low", "high", "max")),
-    ),
-    # 2026-11-14: declared 1,000,000; live probe accepted exactly
-    # 1,000,000 prompt tokens and rejected 1,080,000 with the vendor's own
-    # message "context window exceeds limit". Floor: 1,000,000.
-    "minimax-m3.1-flash-free": ModelProfile(
-        id="minimax-m3.1-flash-free",
-        limits=Limits(context=1_000_000, output=512_000, prompt_chars=GATE_PROMPT_CHARS),
-        capabilities=Capabilities(
-            reasoning=True,
-            efforts=("low", "medium", "high", "xhigh", "max"),
-            attachment=True,
-        ),
-    ),
     "mimo-v2.6-flash-free": ModelProfile(
         id="mimo-v2.6-flash-free",
         limits=Limits(context=200_000, output=32_000),
@@ -220,19 +218,7 @@ _PROFILES: dict[str, ModelProfile] = {
             attachment=True,
         ),
     ),
-    "longcat-2.5-free": ModelProfile(
-        id="longcat-2.5-free",
-        limits=Limits(context=1_000_000, output=262_144),
-        capabilities=Capabilities(
-            reasoning=True,
-            efforts=(),  # toggle only — no strength ladder published
-            temperature=False,
-            structured_output=False,
-            attachment=True,
-        ),
-    ),
-    # reasoning deltas exist upstream but this id publishes no interleaved
-    # field, so streamed thinking text is not expected back.
+    # 2026-11-23 catalogue: context 262144 / output 131072.
     "iceman-free": ModelProfile(
         id="iceman-free",
         limits=Limits(context=262_144, output=131_072),
@@ -245,15 +231,25 @@ _PROFILES: dict[str, ModelProfile] = {
             reasoning_field="",
         ),
     ),
-    "inkling-2-small-free": ModelProfile(
-        id="inkling-2-small-free",
+    # --- ids that entered the free catalogue 2026-11-23 (verbatim limits) ---
+    "tidepool-alpha-free": ModelProfile(
+        id="tidepool-alpha-free",
         limits=Limits(context=1_048_576, output=131_072),
+        capabilities=Capabilities(reasoning=True, efforts=()),
+    ),
+    "qwen4-max-free": ModelProfile(
+        id="qwen4-max-free",
+        limits=Limits(context=1_000_000, output=262_144),
+        capabilities=Capabilities(reasoning=True, efforts=(), attachment=True),
+    ),
+    # The catalogue publishes a 64k window and no output limit (its output
+    # modality is "decision", not text), so the output budget falls back to the
+    # CLI's OUTPUT_TOKEN_FALLBACK of 32k.
+    "jev-1.13-free": ModelProfile(
+        id="jev-1.13-free",
+        limits=Limits(context=64_000, output=32_000),
         capabilities=Capabilities(
-            reasoning=True,
-            # "none" is published: the client may switch thinking OFF.
-            efforts=("none", "minimal", "low", "medium", "high", "max"),
-            structured_output=False,
-            attachment=True,
+            reasoning=False, efforts=(), attachment=True, structured_output=False
         ),
     ),
     "beam-free": ModelProfile(
@@ -291,15 +287,13 @@ _PROFILES: dict[str, ModelProfile] = {
             efforts=(),
         ),
     ),
-    # 2026-11-16 new upstream id (canonical tencent/hy4-flash), first seen in
-    # the anonymous catalogue 2026-11-17. Values transcribed verbatim from
-    # that catalogue: context 1,048,576 / input 983,040 / output 65,536,
-    # reasoning efforts [none, high], four image input modalities.
-    # Unlike the other free ids this model is NOT subject to the 32000-about
-    # estimator gate (docs/MODEL_PROFILE.md §11): measured natural CJK 1,281,215
-    # chars -> 867,947 usage tokens all 200; the binding limit is the real
-    # 1,048,576-token window. "none" is only a client-selectable effort level —
-    # reasoning is ON by default; the gateway never disables thinking.
+    # Values transcribed verbatim from the anonymous catalogue (re-read
+    # 2026-11-23): context 1,048,576 / input 983,040 / output 65,536, four
+    # image input modalities. Measured 2026-11-23: a 1,200,000-character
+    # prompt billed 269,310 prompt tokens and returned 200 — the binding
+    # limit is the real 1M-token window. "none" is only a client-selectable
+    # effort level; reasoning is ON by default and the gateway never disables
+    # thinking.
     "hy4-flash-free": ModelProfile(
         id="hy4-flash-free",
         limits=Limits(context=1_048_576, input=983_040, output=65_536),
@@ -436,7 +430,23 @@ def _compact_json(value: Any) -> str:
 #: midpoint: high by 3.8% on the low sample, low by 8.5% on the high one.
 CJK_TOKEN_RATIO = 0.70
 #: Billed prompt tokens per ASCII/code character (~3.6 chars per token).
+#: Re-measured 2026-11-24 against the vendor's own ``usage.prompt_tokens``
+#: on 166 production requests: 370,191 message chars billed 82,747 tokens =
+#: **0.2235 t/char**, so 0.28 was 26% high. The estimator is used for two
+#: things with opposite tolerance: the synthesised client-facing usage frame
+#: (a few percent is fine) and the per-bucket rotation budget (a 26% bias
+#: fires the ONT reboot 26% early, on EVERY bucket, all day). The rotation
+#: path now de-biases explicitly via :data:`BILLED_TOKEN_SCALE`; this ratio
+#: keeps its original value so client-visible usage does not move.
 ASCII_TOKEN_RATIO = 0.28
+#: Estimated-to-billed correction for the rotation budget.
+#: ``estimate_upstream_tokens`` over-reports ASCII prompts by ~26% (it counts
+#: the injected marker prompt and tool JSON at the same density as prose).
+#: Measured 2026-11-24 across 166 production requests: 14.04M billed vs
+#: 17.66M estimated. Applying this makes a "N tokens" budget mean N *billed*
+#: tokens, which is the currency the upstream's daily allowance is metered in
+#: (``counters.record``'s 166-calls == 10.3M-tokens calibration is billed).
+BILLED_TOKEN_SCALE = 0.795
 #: Fixed framing cost: role markers, tool JSON wrapper, chat template.
 PROMPT_OVERHEAD_TOKENS = 300
 #: Billed completion tokens per generated character (CJK-heavy answers).
@@ -533,6 +543,25 @@ def estimate_upstream_tokens(
     )
 
 
+def estimate_billed_tokens(
+    messages: Iterable[Any], tools: Iterable[Any] | None = None
+) -> int:
+    """Prompt tokens as the vendor will actually bill them.
+
+    ``estimate_upstream_tokens`` deliberately over-reports (it is tuned so a
+    client's "context used" reading errs high rather than low). That bias is
+    harmless for a display but not for the rotation budget, which compares the
+    running total against a *billed*-token allowance: a 26% over-report fires
+    the ONT reboot 26% early on every bucket, every window.
+
+    Measured 2026-11-24 over 166 production requests: 14.04M billed against
+    17.66M estimated, i.e. :data:`BILLED_TOKEN_SCALE`. Use this — never
+    ``estimate_upstream_tokens`` — whenever the number feeds a quota decision.
+    """
+
+    return max(0, round(estimate_upstream_tokens(messages, tools) * BILLED_TOKEN_SCALE))
+
+
 def estimate_completion_tokens(chars: int) -> int:
     """Billed completion tokens for ``chars`` generated characters."""
 
@@ -577,6 +606,7 @@ def output_budget(limits: Limits, estimated_input: int = 0) -> int:
 
 __all__ = [
     "ASCII_TOKEN_RATIO",
+    "BILLED_TOKEN_SCALE",
     "CHARS_PER_TOKEN",
     "CJK_TOKEN_RATIO",
     "COMPLETION_TOKEN_RATIO",
@@ -593,6 +623,7 @@ __all__ = [
     "ModelProfile",
     "compaction_ceiling",
     "estimate_completion_tokens",
+    "estimate_billed_tokens",
     "estimate_message",
     "estimate_request",
     "estimate_text",

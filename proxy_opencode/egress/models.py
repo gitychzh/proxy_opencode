@@ -11,6 +11,7 @@ import ipaddress
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -51,6 +52,27 @@ QUOTA_BURST_CORDON_S = 45.0
 QUOTA_BURST_ESCALATE_AFTER = 2
 
 
+def _device_of(agent_url: str) -> str:
+    """Fate-sharing key for an agent URL: the host, never the port.
+
+    Two buckets on the same host are two uplinks of ONE machine, so an ONT
+    reboot on either one drops both agents. Stripping the port is what makes
+    that relationship visible to the pool; keeping the port would model them
+    as independent devices, which is exactly the 2026-11-24 bug (2 of 3
+    carrier buckets declared dead by a rotation that only needed one).
+
+    The URL is parsed defensively: a malformed value falls back to the raw
+    string, which at worst makes a bucket its own device (today's behaviour)
+    rather than raising inside a constructor the config loader calls.
+    """
+
+    try:
+        parts = urlsplit(agent_url)
+    except ValueError:
+        return agent_url
+    return (parts.hostname or agent_url).lower()
+
+
 def prefix_parts(expect_prefix: str | None) -> list[str]:
     """Split a CIDR prefix list, dropping blank parts.
 
@@ -70,9 +92,15 @@ def prefix_parts(expect_prefix: str | None) -> list[str]:
 class EgressSpec:
     """One egress path: name, agent URL, optional bucket-identity prefix."""
 
-    __slots__ = ("name", "agent_url", "expect_prefix")
+    __slots__ = ("name", "agent_url", "expect_prefix", "device")
 
-    def __init__(self, name: str, agent_url: str, expect_prefix: str | None = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        agent_url: str,
+        expect_prefix: str | None = None,
+        device: str | None = None,
+    ) -> None:
         if not name or "/" in name:
             raise ValueError(f"bad egress name {name!r}")
         if not agent_url.startswith(("http://", "https://")):
@@ -85,6 +113,19 @@ class EgressSpec:
         self.name = name
         self.agent_url = agent_url
         self.expect_prefix = expect_prefix
+        # Physical host this agent runs on — the fate-sharing domain. Two
+        # buckets that differ only by PORT are two uplinks of ONE machine
+        # (production: `100.109.109.108:10001` = mobile wired,
+        # `:10002` = telecom WiFi, both on the same Windows box). Rebooting
+        # either ONT takes that machine — and therefore BOTH agents — off the
+        # network for the whole rotation, measured 2026-11-24: every mobile
+        # rotation was followed by a telecom `probe_failed` 31-51s later, and
+        # every telecom rotation by a mobile one 44s later, while cc9's
+        # rotations never touched a sibling. Derived from the URL host by
+        # default so a mis-set config cannot silently split a shared box into
+        # two independent "devices"; `device=` overrides it for deployments
+        # that front several hosts through one address.
+        self.device = device if device else _device_of(agent_url)
 
     def matches_prefix(self, ip: str | None) -> bool:
         """True when the reported IP satisfies the bucket prefix.
@@ -145,6 +186,18 @@ class EgressState:
     rotating: bool = False
     egress_ip: str | None = None
     egress_ip_at: str | None = None
+    # Completed requests served on the CURRENT egress address, and the
+    # monotonic time that address was first observed. Together they answer
+    # the attribution question the 429 rule needs: "could OUR traffic have
+    # burned this address's daily allowance?" A brand-new address with zero
+    # completed calls cannot have — the allowance is metered per IP per UTC
+    # day, and this IP has served nothing all day. Measured 2026-11-24
+    # 08:06:20-08:06:42: cc9 rotated onto 112.83.208.252, hard-429'd 22s
+    # later on its FIRST request, and was benched "daily quota exhausted"
+    # and rebooted again — one of three buckets that went down together and
+    # pushed every request onto the backup chain for ~3 minutes.
+    served_on_ip: int = 0
+    egress_ip_changed_at: float = 0.0
     # Pure observation bookkeeping (0.8.26): signature of the last
     # (previous, current) egress-IP pair the probe recorded, and the
     # monotonic time it was recorded. ``EgressPool._probe_one`` uses the
@@ -169,6 +222,34 @@ class EgressState:
 
     def cordoned(self, now: float) -> bool:
         return self.cordoned_until > now
+
+    def fresh_address(self) -> bool:
+        """True while a KNOWN address has served nothing since it was issued.
+
+        Used by the hard-429 attribution rule: a per-IP daily allowance
+        cannot be spent by an address that has completed zero calls. See
+        ``served_on_ip`` for the 2026-11-24 measurement that made this
+        necessary.
+
+        Deliberately conservative — all three must hold:
+
+        * the address is known (``egress_ip``), because "we never learned
+          which IP this is" is not evidence that it is new;
+        * ``egress_ip_changed_at`` is set, i.e. the pool WITNESSED this
+          address being issued (a rotation landed, or the probe saw the
+          address change) rather than adopting it at process start;
+        * no call has completed on it yet.
+
+        When any of those is missing the bucket falls back to the ordinary
+        daily-quota reading, which is the behaviour every earlier version
+        had — the rule only ever removes a reboot, never adds one.
+        """
+
+        return (
+            bool(self.egress_ip)
+            and self.egress_ip_changed_at > 0.0
+            and self.served_on_ip == 0
+        )
 
     def cooling_down(self, now: float) -> bool:
         """True while this bucket is demoted (still usable, picked last)."""
@@ -207,6 +288,9 @@ class EgressState:
             "failures": self.failures,
             "last_error": self.last_error,
             "rotating": self.rotating,
+            # Fate-sharing domain: buckets sharing this value share a physical
+            # host, so one ONT reboot takes all of them off the network.
+            "device": self.spec.device,
             "egress_ip": self.egress_ip,
             "egress_ip_at": self.egress_ip_at,
             "expect_prefix": self.spec.expect_prefix,

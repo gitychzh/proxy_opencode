@@ -39,7 +39,7 @@ import httpx
 
 from ...config import Settings
 from ...egress.pool import EgressPool, Lease, PoolExhausted
-from ...model_profile import estimate_upstream_tokens
+from ...model_profile import estimate_billed_tokens, estimate_upstream_tokens
 from ...model_profile import profile as model_profile
 from ..openai_http import ResponseLike, StreamRelay, _raw_relay_body
 from ..zen_bun_transport import BunTransport, BunTransportError
@@ -171,12 +171,23 @@ class ZenDirectAdapter:
         model = self._zen_model(payload.get("model"))
         body = self._build_body(payload, model)
         body["stream"] = True
-        applied = self._apply_policy(body, model)
+        self._apply_policy(body, model)
         stream = bool(payload.get("stream"))
-        # Estimated prompt tokens for this request. Stamped onto every lease
-        # below so the bucket's daily TOKEN budget can be metered — the
-        # upstream quota is spent in tokens, not calls (2026-10-28).
-        estimated = applied.estimated_input
+        # Prompt tokens this request will be BILLED, stamped onto every lease
+        # below so the bucket's daily token budget is metered in the currency
+        # the upstream actually charges in (2026-10-28: 166 calls == 10.3M
+        # billed prompt tokens == one IP's daily allowance).
+        #
+        # Deliberately NOT ``applied.estimated_input``: that is
+        # ``estimate_request``, opencode's own ``chars / 4`` reading, which is
+        # a different quantity by construction (it under-reports the vendor
+        # bill by ~2.7x, and it does not count the injected marker prompt or
+        # the merged tool catalogue the gateway adds). Using it as the budget
+        # input is what made the 2026-11-24 rotation thresholds meaningless —
+        # see ``estimate_billed_tokens``.
+        estimated = estimate_billed_tokens(
+            body.get("messages") or [], body.get("tools") or ()
+        )
 
         if self._pool is None:
             result = await self._exchange(

@@ -160,15 +160,39 @@ cordon、换 IP、failover 语义与传输无关。
   403 门槛绕过阈值立即触发，共用"每窗口每桶一次"去重与失败冷却
   （`ROTATION_RETRY_COOLDOWN_S=900s`），硬 429 路径另有
   `ZEN_EGRESS_ROTATE_MIN_INTERVAL_S=1800s` 下限防风暴。
-  token 计量的口径：`ZenDirectAdapter` 把上下文闸已算出的估算 prompt 数
-  （`Applied.estimated_input`）**戳在 Lease 上**，仅在 `ok` 释放时折叠进计数
-  （429/5xx 不消耗额度，不得计入）。
+  token 计量的口径：`ZenDirectAdapter` 用 `model_profile.estimate_billed_tokens()`
+  算出的**厂商计费口径** prompt tokens **戳在 Lease 上**，仅在 `ok` 释放时折叠进
+  计数（429/5xx 不消耗额度，不得计入）。**不要再用 `Applied.estimated_input`**：
+  那是 opencode 自己的 `chars/4`，比账单低约 2.7 倍且不含网关注入的 marker
+  prompt 与工具目录——0.8.41 之前的预算阈值全部建立在这个错量上（2026-11-24
+  实测：估算 104,083 vs 厂商 82,747）。
+  **阈值标定（2026-11-24 实测 166 条生产请求）**：prompt tokens p50 91,766 /
+  均值 84,597 / p90 150,982。单次换 IP 让桶离线 77–128 秒（中位 116s），所以
+  阈值必须**贵到只在日额度真要烧穿时才付**——生产取 500 请求 / 9.5M tokens。
+  曾误设为 30 / 1.2M（≈每桶 14 个请求重启一次），三桶一小时累计离线 1265 秒，
+  客户端读作「网关突然很慢」。注意 14.0M 总 prompt 里 71.5% 是 prompt cache
+  命中（10.0M），上游按哪个口径计额未公开，9.5M 是按全额 prompt tokens 取的保守值。
   编排：标记 rotating（选桶跳过、在途自然收尾）→ `POST {agent}/rotate` →
   轮询 `/healthz` 等 IP **变化**（落在 `expect_prefix` 内只作审计，不符时记
   `prefix_mismatch`，不再判失败）→ 清 cordon、计数归零。**`POST` 传输失败不等于
   最终失败**：命令可能已送达或 ONT 自行重拨，照常轮询到 deadline，观测到合法新
   IP 即成功；明确 HTTP 拒绝、或 IP 在 deadline 内未变，才是失败。
   计数快照落 `ZEN_EGRESS_COUNTS_PATH`（`/data` 卷），跨重启存活。
+- **命运共同体（device 分组，0.8.42 起）**：`EgressSpec.device` 默认取 agent URL 的
+  **主机名、忽略端口**（`ZEN_EGRESS_DEVICES` 可覆盖）。同一台机器上的两个桶是
+  两条上行，重启任一光猫都会把两个 agent 一起踢下线。2026-11-24 实测 6 次轮换：
+  mobile 轮换后 telecom 必在 31/32/34/51 秒 `probe_failed`，反之 44 秒；cc9 从不
+  波及邻居。`mark_rotating` 因此按设备成组标记，轮换期间邻居的探针失败
+  （`probe_failed_during_rotation`）不判成自身故障。此前每次轮换白丢 2/3 个运营商
+  桶约 80–100 秒——这是「慢」的第二个来源。
+- **硬 429 的归因前置（0.8.42 起）**：日配额判决之前先做两道排除，命中则判
+  `free_quota_burst`（45s 静默）而非 600s 日配额，也不重启光猫：
+  ①`len(peers) >= 2`——同一窗口内 ≥2 个桶硬 429 是共享池阵发；
+  ②`fresh_address()`——该地址**已知**、池子**亲眼见过它被签发**、且**零成功请求**。
+  一个零成功请求的地址不可能烧穿按 IP/UTC 日的额度（2026-11-24 08:06:42：cc9
+  换到新地址 22 秒后首个请求就硬 429，却被判日配额并再重启一次）。
+  同 IP 重拨回来不算新地址。两者仍在 `QUOTA_BURST_ESCALATE_AFTER` 次后升级——
+  否则桶会每 45 秒重试同一地址永不换 IP（活锁）。
 - **流看门狗**：`STREAM_STALL_S`（上游静默）与 `CLIENT_STALL_S`（客户端写被
   背压阻塞）默认 60s；超时合成 `finish_reason:"length"` + `[DONE]` 优雅收尾，
   并按结局释放租约（`stalled`/`interrupted` 记失败，3 连败 cordon；`cut` 与

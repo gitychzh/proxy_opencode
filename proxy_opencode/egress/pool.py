@@ -250,8 +250,10 @@ class EgressPool:
 
         specs_map = getattr(settings, "zen_egress_proxies", None) or {}
         prefixes = getattr(settings, "zen_egress_expect_prefix", None) or {}
+        devices = getattr(settings, "zen_egress_devices", None) or {}
         specs = [
-            EgressSpec(name, url, prefixes.get(name)) for name, url in specs_map.items()
+            EgressSpec(name, url, prefixes.get(name), devices.get(name))
+            for name, url in specs_map.items()
         ]
         if not specs:
             return None
@@ -621,12 +623,13 @@ class EgressPool:
         """
 
         now = time.monotonic()
+        # Daily-quota verdicts only — a burst bench clears by itself and must
+        # not reboot an ONT (see _note_deadlock for the full reasoning).
         benched = tuple(
             s.spec.name
             for s in self._states
             if s.cordoned(now)
-            and s.cordon_reason.split(" (", 1)[0]
-            in ("free_quota_exhausted", "free_quota_burst")
+            and s.cordon_reason.split(" (", 1)[0] == "free_quota_exhausted"
         )
         if self._observer is None or not benched:
             return
@@ -645,13 +648,59 @@ class EgressPool:
         return len(self._states)
 
     def mark_rotating(self, name: str, rotating: bool) -> bool:
-        """Flag an egress as driving an ONT rotation; selection skips it."""
+        """Flag an egress as driving an ONT rotation; selection skips it.
+
+        The flag is per DEVICE, not per bucket. Production runs two buckets on
+        one Windows box (`:10001` mobile wired, `:10002` telecom WiFi); the
+        ONT reboot the rotator drives takes that whole machine off the network,
+        so its sibling uplink is down for exactly as long even though nothing
+        asked IT to rotate. Flagging only the target left the sibling looking
+        merely "unhealthy", which sent it to the `dead_legs` tier where it kept
+        winning picks and answering them with CONNECT timeouts — measured
+        2026-11-24: 5 of 5 mobile rotations were followed by a telecom probe
+        failure 31-51s later, and every one of those rotations is 2 of the 3
+        carrier buckets out of service at once.
+        """
 
         state = self.find(name)
-        if state is None or state.rotating is bool(rotating):
+        if state is None:
             return False
-        state.rotating = bool(rotating)
-        return True
+        device = state.spec.device
+        changed = False
+        for peer in self._states:
+            if peer.spec.device != device:
+                continue
+            if peer.rotating is bool(rotating):
+                continue
+            peer.rotating = bool(rotating)
+            changed = True
+            if rotating:
+                # A sibling that was healthy when the reboot started is not
+                # "dead" — it is collateral. Drop its alert bookkeeping so the
+                # unavoidable probe failure that follows is attributed to the
+                # rotation (INFO) instead of being reported as a fresh outage.
+                peer.probe_alert_sent = False
+        return changed
+
+    def device_siblings(self, name: str) -> tuple[str, ...]:
+        """Other buckets on the same physical host (fate-sharing peers)."""
+
+        state = self.find(name)
+        if state is None:
+            return ()
+        device = state.spec.device
+        return tuple(
+            s.spec.name for s in self._states if s.spec.device == device and s.spec.name != name
+        )
+
+    def device_rotating(self, name: str) -> bool:
+        """True while ANY bucket on this egress's host is mid-rotation."""
+
+        state = self.find(name)
+        if state is None:
+            return False
+        device = state.spec.device
+        return any(s.rotating for s in self._states if s.spec.device == device)
 
     def apply_rotation_success(
         self, name: str, ip: str, ip_at: str = "", ip_from: str | None = None
@@ -675,6 +724,21 @@ class EgressPool:
         previous = state.egress_ip
         now = time.monotonic()
         state.egress_ip = ip
+        # A rotation that actually landed on a DIFFERENT address starts that
+        # address's slate clean; the fresh-address attribution rule reads
+        # this. A same-IP re-issue is deliberately excluded — the ONT
+        # re-dialled and the ISP handed back the same address, whose daily
+        # allowance is still spent, so calling it "fresh" would suppress the
+        # one verdict that is correct for it.
+        #
+        # ``ip_from`` covers the process-start case: the rotator captured the
+        # pre-attempt address even when no probe had landed yet, so
+        # ``state.egress_ip`` was still None and the comparison above has
+        # nothing to work with.
+        before = previous or ip_from or ""
+        if before and before != ip:
+            state.served_on_ip = 0
+            state.egress_ip_changed_at = now
         if ip_at:
             state.egress_ip_at = ip_at
         state.last_probe_ok = True
@@ -734,6 +798,9 @@ class EgressPool:
         if ok:
             state.failures = 0
             state.last_error = ""
+            # One more completed call against this address's allowance; the
+            # hard-429 attribution rule below reads it.
+            state.served_on_ip += 1
             # A completed request proves the burst is over: the next hard 429
             # gets the cheap burst verdict again instead of being escalated to
             # a daily bench.
@@ -812,9 +879,52 @@ class EgressPool:
                 # hiccup into a 10-minute pool outage that clients read as
                 # "free usage limit reached" with no allowance burned.
                 peers = self._note_hard_429(state, now)
+                # Attribution before diagnosis (AGENTS.md 429 归因红线): a
+                # per-IP daily allowance cannot be spent by an address that
+                # has completed ZERO calls. Measured 2026-11-24 08:06:20 ->
+                # 08:06:42: cc9 rotated onto 112.83.208.252 and hard-429'd on
+                # its FIRST request 22s later; the daily-quota verdict then
+                # rebooted that ONT again, one of three buckets down at once
+                # (the other two went for threshold/pool_exhausted within the
+                # same minute) which pushed every request onto the backup
+                # chain for ~3 minutes. A fresh address answers the same 429
+                # shape for the transport-stack / body-freshness / session
+                # gates, none of which a new IP fixes — so it gets the cheap
+                # burst bench, not the daily bench and not an ONT reboot.
+                fresh_address = state.fresh_address()
+                if fresh_address:
+                    logger.warning(
+                        "hard 429 on a freshly-issued egress IP with no "
+                        "completed call: not a daily-quota verdict (the "
+                        "allowance cannot have been spent by this address)",
+                        extra={
+                            "egress": state.spec.name,
+                            "egress_ip": state.egress_ip,
+                            "peers": ";".join(peers),
+                            "retry_after_s": retry_after_s,
+                        },
+                    )
+                    EVENTS.emit(
+                        "hard_429_on_fresh_ip",
+                        egress=state.spec.name,
+                        egress_ip=state.egress_ip,
+                        peers=";".join(peers),
+                        retry_after_s=round(retry_after_s, 1)
+                        if retry_after_s is not None
+                        else None,
+                    )
+                # Two independent reasons to prefer the cheap bench over the
+                # daily one. Both still escalate after
+                # QUOTA_BURST_ESCALATE_AFTER verdicts — that is what keeps a
+                # fresh address from becoming a livelock: an IP that keeps
+                # 429ing after two CLI-like re-tests is useless, and the pool
+                # must ask for a DIFFERENT address instead of re-testing this
+                # one every 45s forever. The escalation is bounded by
+                # ZEN_EGRESS_ROTATE_MIN_INTERVAL_S and the per-window rotation
+                # cap, so it cannot become the 2026-10-25 reboot storm.
                 if (
                     self._burst_cordon_s > 0
-                    and len(peers) >= 2
+                    and (len(peers) >= 2 or fresh_address)
                     and state.burst_verdicts < QUOTA_BURST_ESCALATE_AFTER
                 ):
                     state.burst_verdicts += 1
@@ -836,6 +946,15 @@ class EgressPool:
                     # back too, otherwise the pool still sits out the full
                     # daily bench for a hiccup that is already over.
                     self._shorten_burst_cordons(now, self._burst_cordon_s)
+                    # A shared-pool burst is NOT a burned allowance, so it must
+                    # not reach the rotator as a quota verdict: rebooting the
+                    # ONT of every bucket that participates in a hiccup is the
+                    # 2026-10-25 failure (32/20/13 reboots in one day), and it
+                    # drops a whole LAN's uplink for ~80s each time. Rewriting
+                    # the kind is what keeps ZEN_ROTATE_ON_HARD_429 honest —
+                    # that switch is documented to fire on *daily quota*, and
+                    # this shape only looks like one.
+                    kind = "http_429_burst"
                 else:
                     window_s = seconds_to_window_reset()
                     capped = (
@@ -864,6 +983,16 @@ class EgressPool:
                 # out of rotation, the pool must ask the device side for a
                 # new IP rather than re-test the same burned address when the
                 # capped cordon expires (2026-11-24 outage).
+                #
+                # Only the DAILY branch escalates. A burst bench — including
+                # one earned by a fresh address — clears by itself within
+                # seconds on the SAME address, so re-dialling the ONT for it
+                # reboots a LAN to "fix" a hiccup that is already over, and
+                # since a burst hits every bucket at once the deadlock set
+                # would be the whole pool (every ONT rebooted together).
+                # A burst that really is an exhaustion escalates on its own
+                # after QUOTA_BURST_ESCALATE_AFTER verdicts, at which point
+                # this branch runs and the re-dial is correct.
                 self._note_deadlock(state, now, "free_quota_exhausted")
         elif kind == "free_tier_rejected":
             # The free-tier gate flagged this bucket's egress IP: it cannot
@@ -1161,15 +1290,25 @@ class EgressPool:
 
         if self._usable_after(state, now) > 0:
             return
-        # Every bucket benched by a per-IP verdict is equally burned: the
-        # quota is metered per source address, so each one needs its own
+        # Every bucket benched by a DAILY-quota verdict is equally burned: the
+        # allowance is metered per source address, so each one needs its own
         # fresh IP before the pool is healthy again.
+        #
+        # A `free_quota_burst` bench is deliberately NOT collected here. That
+        # verdict is the shared-pool throttle, whose defining property is that
+        # it clears on its own within seconds-to-minutes on the SAME address
+        # (2026-11-17: three carriers 429'd together and telecom answered 200
+        # eight seconds later). Re-dialling the ONT for it reboots the LAN to
+        # "fix" a hiccup that was already over — and since a burst hits every
+        # bucket at once, the deadlock set would be the whole pool, i.e. every
+        # ONT rebooted at the same moment. Bursts are handled by the short
+        # cordon alone; if one escalates into a real exhaustion, that bucket's
+        # reason becomes `free_quota_exhausted` and lands here naturally.
         benched = tuple(
             s.spec.name
             for s in self._states
             if s.cordoned(now)
-            and s.cordon_reason.split(" (", 1)[0]
-            in ("free_quota_exhausted", "free_quota_burst")
+            and s.cordon_reason.split(" (", 1)[0] == "free_quota_exhausted"
         )
         logger.error(
             "egress pool exhausted: the quota verdict on this bucket left "
@@ -1440,6 +1579,15 @@ class EgressPool:
                         current=ip,
                         matches_prefix=state.spec.matches_prefix(ip),
                     )
+            if ip_changed and state.egress_ip:
+                # The address itself changed (ISP re-dial, CGNAT flap): the
+                # new one starts with a clean slate for the attribution rule.
+                # Guarded on a KNOWN previous address — the first observation
+                # after process start also "changes" the IP (None -> x) but
+                # that address may be hours old and genuinely burned, so it
+                # must keep whatever standing the pool can infer for it.
+                state.served_on_ip = 0
+                state.egress_ip_changed_at = now
             state.egress_ip = ip
             state.egress_ip_at = str(payload.get("egress_ip_at") or "")
         # ip-matching is informational only (do not gate health)
@@ -1534,6 +1682,31 @@ class EgressPool:
 
         state.last_probe_at = time.monotonic()
         state.last_probe_ok = False
+        # Collateral damage from a sibling's ONT reboot is not this bucket's
+        # fault and must not be recorded as its own outage. The reboot drops
+        # the shared machine's network, so the sibling agent times out for the
+        # same ~80s the target does. Two things go wrong if that is folded in
+        # as an ordinary failure (both observed 2026-11-24): the ledger reads
+        # a single-uplink rotation as a pool-wide outage, and `healthy=False`
+        # outlives the reboot — the sibling then sits in the `dead_legs` tier,
+        # still selectable, still answering with CONNECT timeouts, until the
+        # next probe round happens to land after the machine is back.
+        #
+        # Keeping the last-known health instead is safe because `rotating` is
+        # already True for the whole window: `available()` refuses to hand out
+        # a lease, so nothing is routed here while the reboot is in flight, and
+        # the first probe after `mark_rotating(False)` decides for real.
+        if state.rotating:
+            logger.info(
+                "egress probe failed while its host is mid-rotation; not an outage",
+                extra={"egress": state.spec.name, "reason": reason[:80]},
+            )
+            EVENTS.emit(
+                "probe_failed_during_rotation",
+                egress=state.spec.name,
+                reason=reason[:80],
+            )
+            return
         if was_healthy is None:
             was_healthy = state.healthy
         state.healthy = False

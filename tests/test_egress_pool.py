@@ -2091,11 +2091,21 @@ async def test_wrong_network_probe_reason_is_distinguishable(tmp_path) -> None: 
 
 @pytest.mark.asyncio
 async def test_last_quota_verdict_escalates_instead_of_benching_silently() -> None:
-    """The 429 that empties the pool must request a re-dial.
+    """The 429 that empties the pool must eventually request a re-dial.
 
     Measured 2026-11-24: three carrier buckets 429'd, each was cordoned for
     the capped window, and the only response was to retry the same burned
     IPs when the cordons expired. A per-IP allowance needs a fresh address.
+
+    The escalation is NOT immediate, and that is deliberate: two buckets
+    hard-429ing inside ``QUOTA_BURST_WINDOW_S`` is the shared-pool throttle
+    shape (2026-11-17: three carriers 429'd within 3s and one answered 200
+    eight seconds later), so the first two rounds get the cheap burst bench.
+    What this test pins is the end state — a burst that keeps repeating is a
+    real exhaustion, so the ladder escalates and the LAST usable bucket
+    asks the device side for a new IP. Every benched bucket is renewed, not
+    just the last one to answer: the other one still holds a burned address
+    and would re-burn the pool.
     """
 
     pool = make_pool("a", "b")
@@ -2103,19 +2113,42 @@ async def test_last_quota_verdict_escalates_instead_of_benching_silently() -> No
     observer = _RecordingObserver()
     pool.attach_release_observer(observer)
 
-    first = await pool.acquire()
-    await pool.release(first, ok=False, kind="http_429", retry_after_s=60000.0)
-    # A healthy sibling still exists: stay silent, that is the whole point.
+    async def exhaust_round() -> list[str]:
+        served: list[str] = []
+        while True:
+            try:
+                lease = await pool.acquire()
+            except PoolExhausted:
+                return served
+            served.append(lease.name)
+            await pool.release(
+                lease, ok=False, kind="http_429", retry_after_s=60000.0
+            )
+
+    # Round 1: a and b 429 together → shared-pool burst, stay silent. A
+    # healthy sibling does not exist any more, but the burst verdict is not
+    # proof that an allowance is gone.
+    assert await exhaust_round() == ["a", "b"]
+    assert observer.deadlocks == []
+    assert all(
+        s.cordon_reason.startswith("free_quota_burst") for s in pool._states
+    )
+
+    # Round 2: the burst repeats. Still the cheap bench (the escalation cap
+    # is reached *after* QUOTA_BURST_ESCALATE_AFTER verdicts).
+    for state in pool._states:  # noqa: SLF001 - simulate the cordon expiring
+        state.cordoned_until = 0.0
+    assert await exhaust_round() == ["a", "b"]
     assert observer.deadlocks == []
 
-    second = await pool.acquire()
-    assert second.name != first.name
-    await pool.release(second, ok=False, kind="http_429", retry_after_s=60000.0)
+    # Round 3: the burst has now repeated often enough to be a genuine
+    # exhaustion. The daily bench lands and the pool asks for fresh IPs.
+    for state in pool._states:  # noqa: SLF001
+        state.cordoned_until = 0.0
+    assert await exhaust_round() == ["a", "b"]
 
     assert len(observer.deadlocks) == 1
     names, reason = observer.deadlocks[0]
-    # EVERY per-IP benched bucket is renewed, not just the last one: the
-    # other one still holds a burned address and would re-burn the pool.
     assert set(names) == {"a", "b"}
     assert reason == "free_quota_exhausted"
 
@@ -2159,3 +2192,239 @@ async def test_burned_retry_walk_is_not_a_pool_wide_exhaustion() -> None:
     with pytest.raises(PoolExhausted) as excinfo:
         await pool.acquire(exclude=frozenset({"a", "b"}))
     assert excinfo.value.exhausted is False
+
+
+# ------------------------------------------------------- fate sharing (device)
+
+
+def test_device_is_derived_from_the_host_and_ignores_the_port() -> None:
+    """Two uplinks of one box are ONE device (2026-11-24 incident).
+
+    Production runs `owin10-mobile=…:10001` and `owin10-telecom=…:10002` on
+    the same Windows host. Rebooting either ONT takes that host off the
+    network, so both agents time out; modelling them as independent devices
+    made one rotation look like two dead buckets.
+    """
+
+    mobile = EgressSpec("owin10-mobile", "http://100.109.109.108:10001")
+    telecom = EgressSpec("owin10-telecom", "http://100.109.109.108:10002")
+    cc9 = EgressSpec("cc9", "http://100.99.99.95:10001")
+    assert mobile.device == telecom.device == "100.109.109.108"
+    assert cc9.device == "100.99.99.95"
+
+
+def test_device_can_be_overridden_for_shared_front_ends() -> None:
+    """An explicit device wins over the derived host (reverse-proxy layouts)."""
+
+    a = EgressSpec("a", "http://10.0.0.1:10001", device="box-a")
+    b = EgressSpec("b", "http://10.0.0.1:10002", device="box-b")
+    assert a.device != b.device
+
+
+def test_mark_rotating_flags_every_bucket_on_the_same_device() -> None:
+    specs = [
+        EgressSpec("mobile", "http://10.9.9.9:10001"),
+        EgressSpec("telecom", "http://10.9.9.9:10002"),
+        EgressSpec("cc9", "http://10.8.8.8:10001"),
+    ]
+    pool = EgressPool(specs)
+    assert pool.mark_rotating("mobile", True) is True
+    assert pool.find("mobile").rotating is True
+    assert pool.find("telecom").rotating is True
+    # A different host is untouched: its ONT is a different machine.
+    assert pool.find("cc9").rotating is False
+    assert pool.device_siblings("mobile") == ("telecom",)
+    assert pool.device_rotating("telecom") is True
+    assert pool.device_rotating("cc9") is False
+
+    pool.mark_rotating("mobile", False)
+    assert pool.find("telecom").rotating is False
+
+
+@pytest.mark.asyncio
+async def test_sibling_bucket_is_not_selected_while_its_host_rotates() -> None:
+    """The collateral bucket must never win a pick mid-reboot.
+
+    Before the device grouping the sibling only went `healthy=False`, which
+    lands it in the `dead_legs` tier — still selectable. Production answered
+    those picks with CONNECT timeouts (2026-11-24).
+    """
+
+    specs = [
+        EgressSpec("mobile", "http://10.9.9.9:10001"),
+        EgressSpec("telecom", "http://10.9.9.9:10002"),
+        EgressSpec("cc9", "http://10.8.8.8:10001"),
+    ]
+    pool = EgressPool(specs)
+    for state in pool._states:  # noqa: SLF001 - deterministic setup
+        state.healthy = True
+    pool.mark_rotating("mobile", True)
+
+    picked = set()
+    for _ in range(12):
+        lease = await pool.acquire()
+        picked.add(lease.name)
+        await pool.release(lease, ok=True)
+    assert picked == {"cc9"}
+
+
+def test_probe_failure_during_rotation_keeps_the_last_known_health() -> None:
+    """A sibling's probe timeout is collateral, not an outage of its own.
+
+    Recording it as a real failure both polluted the ledger and left the
+    bucket unhealthy after the reboot finished, which is what pushed it into
+    the `dead_legs` tier.
+    """
+
+    specs = [
+        EgressSpec("mobile", "http://10.9.9.9:10001"),
+        EgressSpec("telecom", "http://10.9.9.9:10002"),
+    ]
+    pool = EgressPool(specs)
+    telecom = pool.find("telecom")
+    telecom.healthy = True
+    pool.mark_rotating("mobile", True)
+
+    pool._mark_probe_failed(telecom, "ConnectTimeout")  # noqa: SLF001
+
+    assert telecom.healthy is True
+    assert telecom.last_probe_ok is False
+
+
+def test_probe_failure_outside_a_rotation_still_marks_the_bucket_dead() -> None:
+    """The collateral carve-out must not weaken ordinary health tracking."""
+
+    pool = make_pool("a")
+    state = pool._states[0]  # noqa: SLF001
+    state.healthy = True
+    pool._mark_probe_failed(state, "ConnectTimeout")  # noqa: SLF001
+    assert state.healthy is False
+
+
+# ------------------------- hard 429 on a freshly-issued address (0.8.42)
+#
+# 2026-11-24 08:06:20-08:07:03: all three carrier buckets were issued new
+# addresses within 43 seconds (cc9 112.83.208.252, owin10-mobile
+# 36.149.55.210, owin10-telecom 114.239.217.39). cc9 hard-429'd on its FIRST
+# request 22s after landing on the new address and was benched "per-IP daily
+# quota exhausted", which rebooted that ONT again; mobile repeated the shape
+# 21s later. Three buckets went down together and every request fell through
+# to the backup chain for ~3 minutes — the "gateway is slow" report.
+#
+# A per-IP daily allowance cannot be spent by an address that has completed
+# zero calls, so that verdict is an attribution error: the same 429 shape is
+# also produced by the transport-stack, body-freshness and session gates,
+# none of which a new IP fixes (AGENTS.md 429 归因红线).
+
+
+@pytest.mark.asyncio
+async def test_hard_429_on_a_freshly_issued_address_is_not_a_daily_verdict() -> None:
+    pool = make_pool("a", quota_cordon_max_s=600.0)
+    mark_healthy(pool)
+    state = pool._states[0]  # noqa: SLF001
+
+    # The pool WITNESSED this address being issued (rotation landed here).
+    pool.apply_rotation_success("a", "112.83.208.252", ip_from="116.147.31.39")
+    assert state.fresh_address() is True
+
+    lease = await pool.acquire()
+    await pool.release(lease, ok=False, kind="http_429", retry_after_s=59484.0)
+
+    assert state.cordon_reason.startswith("free_quota_burst")
+    assert state.cordon_remaining_s(time.monotonic()) <= 45.0
+    assert state.burst_verdicts == 1
+
+
+@pytest.mark.asyncio
+async def test_fresh_address_verdict_escalates_instead_of_livelocking() -> None:
+    """A fresh IP that keeps 429ing must eventually stop being re-tested.
+
+    The cheap bench is right for the FIRST verdicts (the allowance provably
+    cannot be spent by an address with zero completed calls), but a bucket
+    that 429s again after two CLI-like re-tests is useless on that address.
+    Without the escalation the bucket would re-test the same address every
+    45s forever and the pool would never ask for a different one. The
+    escalation is bounded by the rotation min-interval and the per-window
+    rotation cap, so it cannot become the 2026-10-25 reboot storm.
+    """
+
+    pool = make_pool("a", quota_cordon_max_s=600.0)
+    mark_healthy(pool)
+    state = pool._states[0]  # noqa: SLF001
+    pool.apply_rotation_success("a", "112.83.208.252", ip_from="116.147.31.39")
+
+    for expected in range(1, QUOTA_BURST_ESCALATE_AFTER + 1):
+        lease = await pool.acquire()
+        await pool.release(lease, ok=False, kind="http_429", retry_after_s=59484.0)
+        assert state.burst_verdicts == expected
+        assert state.cordon_reason.startswith("free_quota_burst")
+        state.cordoned_until = 0.0  # the burst bench expires
+
+    # The next verdict escalates to the daily bench.
+    lease = await pool.acquire()
+    await pool.release(lease, ok=False, kind="http_429", retry_after_s=59484.0)
+    assert state.cordon_reason.startswith("free_quota_exhausted")
+    assert state.cordon_remaining_s(time.monotonic()) > 300.0
+
+
+@pytest.mark.asyncio
+async def test_one_completed_call_restores_the_daily_quota_reading() -> None:
+    """The carve-out is scoped to addresses with zero completed calls."""
+
+    pool = make_pool("a", quota_cordon_max_s=600.0)
+    mark_healthy(pool)
+    state = pool._states[0]  # noqa: SLF001
+    pool.apply_rotation_success("a", "112.83.208.252", ip_from="116.147.31.39")
+
+    lease = await pool.acquire()
+    await pool.release(lease, ok=True, kind="ok")
+    assert state.fresh_address() is False
+
+    lease = await pool.acquire()
+    await pool.release(lease, ok=False, kind="http_429", retry_after_s=59484.0)
+
+    assert state.cordon_reason.startswith("free_quota_exhausted")
+    assert state.cordon_remaining_s(time.monotonic()) > 300.0
+
+
+def test_unknown_address_is_not_treated_as_fresh() -> None:
+    """'We never learned the IP' is not evidence that it is new.
+
+    The process-start window (before the first probe answers) must keep the
+    ordinary daily-quota reading, otherwise a bucket adopting an hours-old,
+    genuinely burned address would dodge the only correct verdict for it.
+    """
+
+    state = EgressState(EgressSpec("a", "http://a:10001"))
+    assert state.fresh_address() is False
+
+    state.egress_ip = "1.2.3.4"  # learned, but never seen being issued
+    assert state.fresh_address() is False
+
+    state.egress_ip_changed_at = time.monotonic()
+    assert state.fresh_address() is True
+
+    state.served_on_ip = 1
+    assert state.fresh_address() is False
+
+
+@pytest.mark.asyncio
+async def test_same_ip_reissue_keeps_the_daily_quota_reading() -> None:
+    """An ONT re-dial that gets the SAME address back is not a fresh start.
+
+    Measured 2026-10-29: the ISP re-issued cc9's address and the bucket was
+    still burned; calling that address "fresh" would suppress the one
+    verdict that is correct for it.
+    """
+
+    pool = make_pool("a", quota_cordon_max_s=600.0)
+    mark_healthy(pool)
+    state = pool._states[0]  # noqa: SLF001
+    state.egress_ip = "116.147.31.39"
+    state.served_on_ip = 40
+    state.egress_ip_changed_at = time.monotonic() - 3600.0
+
+    pool.apply_rotation_success("a", "116.147.31.39", ip_from="116.147.31.39")
+
+    assert state.served_on_ip == 40
+    assert state.fresh_address() is False

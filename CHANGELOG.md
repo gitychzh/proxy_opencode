@@ -5,6 +5,60 @@
 
 ## [Unreleased]
 
+### Fixed — 网关「突然很慢」：轮换阈值把每个桶每 14 个请求重启一次（0.8.42，2026-11-24）
+
+线上症状：用户报「网关非常慢，跟两个小时前无法比」。实测结论分三层，只有第三层
+是代码 BUG，但它把前两层放大了。
+
+**第一层（非 BUG）：用户自己的会话变大了。** 当日 166 条生产请求的厂商账单
+usage：prompt tokens 中位数 91,766（08:00 时 2,609，09:00 时 152,653，59 倍）。
+按 prompt 规模分组的延迟：0k→TTFB p50 3,698ms；40k→5,166ms；80k→7,971ms；
+120k→8,553ms；160k→9,137ms。延迟曲线完全由 prompt 规模解释。
+
+**第二层（非 BUG）：网关自身开销可忽略。** 固定 360KB body 的 8 轮交叉对照：
+经网关 3,902–10,870ms vs 直连上游 4,023–11,059ms，网关只多约 0.6s。预处理
+全链路 ~55ms（json.loads 0.9 / render_prompt 0.7 / build_body 1.1 /
+json.dumps 1.8 / token 估算 51.1 / build_headers 0.0）。
+
+**第三层（真 BUG）：轮换阈值把池子打成了筛子。** `ZEN_EGRESS_TOKEN_ROTATION`
+当时是 1.2M，而实测每请求计费 prompt tokens 均值 84,597 —— **每桶约 14 个请求
+就重启一次光猫**。单次换 IP 实测 77–128 秒（中位 116s），期间该桶退出选择。
+当日 08:06–09:15 三桶累计离线 1265 秒（cc9 610s / mobile 477s / telecom 178s），
+流量全压到剩下的桶，`ZEN_EGRESS_MAX_INFLIGHT=2` 之后开始排队。08:06–08:09
+两分钟内三桶同时下线，08:09:43 即出现 `fallback_engaged: primary timeout`。
+
+**根因与修复**
+
+1. **计费口径错了一个量**。`zen.client` 之前把 `applied.estimated_input` 盖到
+   租约上，那是 opencode 自己的 `chars/4`，与厂商账单不是同一个量（低 ~2.7 倍，
+   且不含网关注入的 marker prompt 与工具目录）。新增
+   `model_profile.estimate_billed_tokens()`（`BILLED_TOKEN_SCALE = 0.795`，
+   由「估算 104,083 vs 厂商 82,747」标定），改由它产出预算输入。
+2. **新 IP 上的硬 429 被误判成日配额耗尽**。2026-11-24 08:06:20–08:06:42：
+   cc9 轮换到 `112.83.208.252`，**22 秒后在这条全新地址的第一个请求上**硬 429，
+   被判 `free_quota_exhausted` 并**再重启一次光猫**；mobile 21 秒后重复同一形状。
+   一个零成功请求的地址不可能烧穿按 IP/UTC 日的额度。`EgressState` 新增
+   `served_on_ip` / `egress_ip_changed_at`，`fresh_address()` 要求三个条件同时
+   成立（地址已知、池子**亲眼见过**它被签发、零成功请求），命中时判
+   `free_quota_burst`（45s 静默）而非日配额。同一 IP 重拨回来不算新地址。
+   该判定仍会在 `QUOTA_BURST_ESCALATE_AFTER` 次后升级——否则桶会每 45 秒重试
+   同一地址永不换 IP（活锁），升级由 `ZEN_EGRESS_ROTATE_MIN_INTERVAL_S` 与
+   每窗口上限封顶，不会变成 2026-10-25 的重启风暴。
+3. **同机双桶在 ONT 轮换时一起判死**。`owin10-mobile`(`:10001`) 与
+   `owin10-telecom`(`:10002`) 是同一台 Windows 盒子的两条上行。实测 6 次轮换：
+   每次 mobile 轮换后 31/32/34/51 秒 telecom 必然 `probe_failed`，反之 44 秒；
+   cc9 的轮换从不波及邻居。新增 `EgressSpec.device`（默认取 agent URL 的
+   主机名、忽略端口，`ZEN_EGRESS_DEVICES` 可覆盖），`mark_rotating` 按设备
+   成组标记，轮换期间邻居的探针失败不再判成自身故障。此前每次轮换白丢 2/3
+   个运营商桶约 80–100 秒。
+4. **配置回退**。生产 `env.list` 的 `ZEN_EGRESS_ROTATION` 500→30、
+   `ZEN_EGRESS_TOKEN_ROTATION` 9.5M→1.2M 是 0.8.41 部署时误改，已改回并
+   在 `deploy/ecs/env.example` 写明标定依据（含 71.5% prompt-cache 命中的口径提醒）。
+
+新增回归：新地址上的硬 429 判 burst 而非日配额、该判定仍会升级（防活锁）、
+一次成功请求即恢复日配额读法、未知地址不算新地址、同 IP 重拨不算新地址、
+同设备成组轮换、轮换期间邻居探针失败不算故障。
+
 ### Fixed — 出口池无法自愈：429 死锁、死腿判健康、兜底预算被烧光（0.8.41，2026-11-24）
 
 线上症状：`zen request failed: TypeError: ECONNRESET` → HTTP 502。排查后是四条
