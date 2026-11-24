@@ -134,10 +134,10 @@ cordon、换 IP、failover 语义与传输无关。
   与 403 门槛（`free_tier_rejected`）都是**对出口 IP 的判决**——探针观测到 IP 变化
   且就绪时立即解除（`cordon_lifted`，IP 不在 `expect_prefix` 内时另记
   `prefix_mismatch` 审计事件）。**传输失败（任何次数）永不 cordon**（0.8.5 起，
-  演练推翻了「3 次才 escalate」——那是同一缺陷的放大版）。**软 429**
-  （`Retry-After`≤3600s）是突发节流而非额度判决，只 cordon 该时长
-  （`free_quota_soft`）。重复判决只静默延长租约、不重复记事件，更短的判决不得覆盖
-  更长的存活 cordon。
+  演练推翻了「3 次才 escalate」——那是同一缺陷的放大版）。**瞬时 429**
+  （`Retry-After` 缺失或 ≤3600s）不是额度判决，**只降权几秒**、不 cordon、
+  不重启光猫（0.8.43 起；此前短 Retry-After 走 `free_quota_soft` cordon）。
+  重复判决只静默延长租约、不重复记事件，更短的判决不得覆盖更长的存活 cordon。
   与 cordon 并列的是**降权（cooldown）**：传输失败/5xx **不移出轮换**，只把桶
   排到选择顺序末尾（`ZEN_EGRESS_COOLDOWN_S=20` × 连续次数，上限
   `ZEN_EGRESS_COOLDOWN_MAX_S=300`），该请求由备用链答完，下一请求照常轮询（含它
@@ -160,6 +160,11 @@ cordon、换 IP、failover 语义与传输无关。
   403 门槛绕过阈值立即触发，共用"每窗口每桶一次"去重与失败冷却
   （`ROTATION_RETRY_COOLDOWN_S=900s`），硬 429 路径另有
   `ZEN_EGRESS_ROTATE_MIN_INTERVAL_S=1800s` 下限防风暴。
+  **没有每窗口换 IP 次数上限**（0.8.43 删除）：旧的 `MAX_ROTATIONS_PER_WINDOW=5`
+  无法区分「ONT 坏了」与「上游拒绝每个地址」，一旦填满而池子又已 bench，网关
+  就再也拿不到可用 IP——2026-11-25 三桶同时撞上限，只能人工强制轮换才恢复。
+  风暴约束只由上面两条冷却承担（2026-10-25 的 32/20/13 次重启事故由
+  `HARD_ROTATE_MIN_INTERVAL_S` 已经挡住）。
   token 计量的口径：`ZenDirectAdapter` 用 `model_profile.estimate_billed_tokens()`
   算出的**厂商计费口径** prompt tokens **戳在 Lease 上**，仅在 `ok` 释放时折叠进
   计数（429/5xx 不消耗额度，不得计入）。**不要再用 `Applied.estimated_input`**：
@@ -185,6 +190,12 @@ cordon、换 IP、failover 语义与传输无关。
   波及邻居。`mark_rotating` 因此按设备成组标记，轮换期间邻居的探针失败
   （`probe_failed_during_rotation`）不判成自身故障。此前每次轮换白丢 2/3 个运营商
   桶约 80–100 秒——这是「慢」的第二个来源。
+- **429 判据（0.8.43，owner 规则）**：只有 `Retry-After > 3600s`（指向次日
+  08:00 窗口重置）才判日配额。实测前提：182 条 429 中 180 条带该时间戳，但同一
+  桶在判决后**同一地址**再度 200 的间隔最短只有 1/4/8 秒（n=63，中位 611s）——
+  上游声明的 8.5 小时不可信，所以 cordon 仍受 `ZEN_QUOTA_CORDON_MAX_S` 封顶，
+  任意一次 200 立即解除。**不存在的 header 不再算日配额**（0.8.42 及更早把它
+  当耗尽，一次在途丢头就能换来整日 bench）。
 - **硬 429 的归因前置（0.8.42 起）**：日配额判决之前先做两道排除，命中则判
   `free_quota_burst`（45s 静默）而非 600s 日配额，也不重启光猫：
   ①`len(peers) >= 2`——同一窗口内 ≥2 个桶硬 429 是共享池阵发；

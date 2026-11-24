@@ -362,7 +362,9 @@ IP 解决。**不得仅凭 429 触发换 IP**（2026-10-25 曾因此单日换 IP
 telecom/cc9 继续 42 发全 200（额度按 IP 计）；cc9 实弹换 IP
 （122.195.202.133 → 112.83.208.198）后立即恢复服务。防风暴靠
 `ZEN_EGRESS_ROTATE_MIN_INTERVAL_S=1800`（同桶两次成功轮换下限 30 分钟）+
-每窗口轮换次数上限 5（0.8.6 起，`MAX_ROTATIONS_PER_WINDOW`）。
+`ROTATION_RETRY_COOLDOWN_S`（失败重试冷却）。**每窗口 5 次上限已于 0.8.43
+删除**——它在 2026-11-25 让三个桶在池子已 bench 的情况下再也换不了 IP，网关
+只能人工强制轮换才恢复。
 `401 AuthError: Missing API key` = 模型门：请求了付费裸 ID（`deepseek-v4.1-flash`
 这类没有 `-free`/`big-pickle` 的 id）。公开别名要靠 `PUBLIC_MODELS` 第三段或
 `ZEN_MODEL_MAP` 映射到免费 id——0.7.17 起两者都生效，别名发布即映射。

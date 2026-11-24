@@ -214,39 +214,53 @@ def test_hard_quota_boundary_is_strictly_greater_than_3600s() -> None:
     assert counters.hard_quota(HARD_QUOTA_RETRY_AFTER_S + 0.5) is True
 
 
-def test_hard_quota_missing_retry_after_is_daily_exhaustion() -> None:
-    """2026-10-16 measurement: quota 429s can carry no Retry-After header.
+def test_headerless_429_is_a_momentary_throttle_not_daily_exhaustion() -> None:
+    """Owner rule (2026-11-25): only a window-reset Retry-After is real quota.
 
-    A missing header (parsed as None) must classify as daily exhaustion,
-    otherwise the hard trigger can never fire and the ONT never rotates
-    on real quota cordons (that day: three cordons, all
-    ``retry_after_s: null``, zero rotation requests).
+    A 429 carrying no usable Retry-After is a momentary throttle: retrying the
+    SAME address a moment later works, so it must not trigger a rotation and
+    must not bench the bucket. Production data behind the rule: a bucket
+    answered 200 six seconds before a hard 429, a 45s-paced probe produced
+    200/429/200/429/200 on one address, and each bucket logged 50+ 200s beside
+    50+ 429s in the same hour.
+
+    (Replaces the 2026-10-16 reading "missing header == exhausted", which
+    benched all three buckets until the next day whenever the header was
+    dropped in transit.)
     """
-
-    counters = EgressCounters()
-    assert counters.hard_quota(None) is True
-    assert counters.should_rotate_on_429("a", None) is True
-
-
-def test_hard_429_rotation_fires_once_per_window() -> None:
-    """A headerless (hard) 429 rotates once; the flag blocks re-firing."""
 
     counters = EgressCounters({"a": 500})
     now = ts_cst(16, 15, 40)
-    assert counters.should_rotate_on_429("a", None, now=now) is True
+    assert counters.hard_quota(None) is False
+    assert counters.should_rotate_on_429("a", None, now=now) is False
+    # A short Retry-After is the same verdict.
+    assert counters.hard_quota(60.0) is False
+    assert counters.should_rotate_on_429("a", 60.0, now=now) is False
+    # Only a value pointing past the hour is the daily window reset.
+    assert counters.hard_quota(30_000.0) is True
+    assert counters.should_rotate_on_429("a", 30_000.0, now=now) is True
+
+
+def test_daily_429_rotation_fires_once_per_window() -> None:
+    """A window-reset 429 rotates once; the flag blocks re-firing."""
+
+    counters = EgressCounters({"a": 500})
+    now = ts_cst(16, 15, 40)
+    assert counters.should_rotate_on_429("a", 30_000.0, now=now) is True
     counters.note_rotation_started("a", now=now)
     assert counters.counts("a", now=now).triggered is True
+    assert counters.should_rotate_on_429("a", 30_000.0, now=now) is False
+    # A momentary 429 never rotates, whether or not a rotation is pending.
     assert counters.should_rotate_on_429("a", None, now=now) is False
-    assert counters.should_rotate_on_429("a", 7000.0, now=now) is False
+    assert counters.should_rotate_on_429("a", 60.0, now=now) is False
     # Successful rotation → new IP is a fresh quota bucket → flag clears.
     counters.reset("a", now=now)
     counters.note_rotation_result("a", ok=True, detail="ip 1 -> 2", now=now)
-    # ...but a 429 that keeps firing right after a reboot must not reboot
-    # again: only a real per-IP quota is cured by a new address, and the
-    # other three 429 causes are indistinguishable (2026-10-25 storm).
-    assert counters.should_rotate_on_429("a", None, now=now) is False
-    assert counters.should_rotate_on_429("a", None, now=now + 1799.0) is False
-    assert counters.should_rotate_on_429("a", None, now=now + 1800.0) is True
+    # ...but a daily 429 that keeps firing right after a reboot must not
+    # reboot again: the hard-429 floor paces it (2026-10-25 storm).
+    assert counters.should_rotate_on_429("a", 30_000.0, now=now) is False
+    assert counters.should_rotate_on_429("a", 30_000.0, now=now + 1799.0) is False
+    assert counters.should_rotate_on_429("a", 30_000.0, now=now + 1800.0) is True
 
 
 def test_hard_429_rotation_floor_can_be_disabled() -> None:
@@ -254,11 +268,11 @@ def test_hard_429_rotation_floor_can_be_disabled() -> None:
 
     counters = EgressCounters({"a": 500}, hard_rotate_min_interval_s=0.0)
     now = ts_cst(16, 15, 40)
-    assert counters.should_rotate_on_429("a", None, now=now) is True
+    assert counters.should_rotate_on_429("a", 30_000.0, now=now) is True
     counters.note_rotation_started("a", now=now)
     counters.note_rotation_result("a", ok=True, detail="ip 1 -> 2", now=now)
     counters.reset("a", now=now)
-    assert counters.should_rotate_on_429("a", None, now=now) is True
+    assert counters.should_rotate_on_429("a", 30_000.0, now=now) is True
 
 
 def test_free_tier_rejection_rotates_once_per_window() -> None:
@@ -474,7 +488,9 @@ async def test_quota_cordon_cleared_by_rotation_success() -> None:
     pool = make_pool("a")
     mark_healthy_with_ip(pool)
     lease = await pool.acquire()
-    await pool.release(lease, ok=False, kind="http_429")
+    await pool.release(
+        lease, ok=False, kind="http_429", retry_after_s=30_000.0
+    )
     state = pool.find("a")
     assert state is not None
     assert state.cordoned(time.monotonic())
@@ -556,13 +572,44 @@ async def test_hard_429_bypasses_threshold_and_rotates() -> None:
 
 @respx.mock
 @pytest.mark.asyncio
-async def test_hard_429_without_retry_after_rotates_once() -> None:
-    """2026-10-16 field day: quota 429s come with no Retry-After header.
+async def test_headerless_429_is_demoted_not_cordoned_or_rotated() -> None:
+    """A 429 with no Retry-After is momentary: retry, never reboot the ONT.
 
-    The headerless shape must still fire the bypass rotation, but the
-    per-window flag from :meth:`note_rotation_started` must stop any
-    stack-up of ONT reboots while the same window keeps 429-ing.
+    Owner rule (2026-11-25). The old reading treated a dropped header as a
+    daily exhaustion and rebooted the ONT; production showed 200/429/200/429
+    on one address at 45s spacing, so the reboot was pure collateral damage.
+
+    Goes through ``pool.release`` (not ``rotator.on_release``) because the
+    demotion is the pool's verdict; the rotator only sees the release after.
     """
+
+    pool = make_pool("a")
+    rotator = make_rotator(pool, {"a": 1_000_000}, poll_s=0.02, timeout_s=0.15)
+    counters = rotator.counters
+    mark_healthy_with_ip(pool)
+    respx.post("http://a:10001/rotate").respond(
+        json={"ok": True, "results": [{"ok": True, "ont": "x", "detail": ""}]}
+    )
+    respx.get("http://a:10001/healthz").side_effect = lambda _r: httpx.Response(
+        200, json={"ready": True, "egress_ip": OLD_IP}
+    )
+
+    lease = await pool.acquire()
+    await pool.release(lease, ok=False, kind="http_429", retry_after_s=None)
+    assert rotator._tasks.get("a") is None, "a momentary 429 must not rotate"
+    assert counters.counts("a").rotations == 0
+    state = pool.find("a")
+    assert state is not None
+    # Demoted for a moment so the retry walk prefers a sibling, but still a
+    # legal candidate — not cordoned out of rotation.
+    assert state.cooling_down(time.monotonic())
+    assert state.cordoned(time.monotonic()) is False
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_window_reset_429_rotates_once_and_is_not_restacked() -> None:
+    """A Retry-After pointing at the 08:00 reset DOES rotate, once a window."""
 
     pool = make_pool("a")
     rotator = make_rotator(pool, {"a": 1_000_000}, poll_s=0.02, timeout_s=0.15)
@@ -576,18 +623,17 @@ async def test_hard_429_without_retry_after_rotates_once() -> None:
         return httpx.Response(200, json={"ready": True, "egress_ip": OLD_IP})
 
     respx.get("http://a:10001/healthz").side_effect = _same_ip
-    rotator.on_release("a", ok=False, kind="http_429", retry_after_s=None)
+    rotator.on_release("a", ok=False, kind="http_429", retry_after_s=30_000.0)
     task = rotator._tasks.get("a")  # noqa: SLF001
-    assert task is not None, "headerless 429 must start the bypass rotation"
+    assert task is not None, "a window-reset 429 must start the rotation"
     outcome = await asyncio.wait_for(task, timeout=5.0)
     assert outcome.ok is False
     assert "unchanged" in outcome.detail
     saw = counters.counts("a")
     assert saw.rotations == 1
     assert saw.triggered is True
-    # Same window, IP still stale-expired: further headerless 429s must
-    # not re-trigger rotations (one per window while the flag holds).
-    rotator.on_release("a", ok=False, kind="http_429", retry_after_s=None)
+    # Same window, IP unchanged: a further daily 429 must not re-trigger.
+    rotator.on_release("a", ok=False, kind="http_429", retry_after_s=30_000.0)
     assert not rotator.running("a")
     assert counters.counts("a").rotations == 1
 
@@ -638,13 +684,13 @@ def test_hard_429_does_not_retry_during_cooldown() -> None:
 
     counters = EgressCounters({"a": 500}, retry_cooldown_s=60.0)
     t0 = 1_000_000.0
-    assert counters.should_rotate_on_429("a", None, now=t0)
+    assert counters.should_rotate_on_429("a", 30_000.0, now=t0)
     counters.note_rotation_started("a", now=t0)
     counters.note_rotation_result("a", ok=False, detail="no onts", now=t0)
     # Immediately after the failure: still within the cooldown.
-    assert not counters.should_rotate_on_429("a", None, now=t0 + 30.0)
+    assert not counters.should_rotate_on_429("a", 30_000.0, now=t0 + 30.0)
     # After the cooldown has elapsed: retry allowed.
-    assert counters.should_rotate_on_429("a", None, now=t0 + 61.0)
+    assert counters.should_rotate_on_429("a", 30_000.0, now=t0 + 61.0)
 
 
 def test_hard_429_retry_blocked_while_attempt_outcome_pending() -> None:
@@ -684,8 +730,8 @@ def test_counter_snapshot_roundtrips_rotation_epoch() -> None:
         raw = _json.load(open(path, encoding="utf-8"))["buckets"]["a"]
         assert raw["last_rotation_epoch"] == t0
         reloaded = EgressCounters({"a": 500}, retry_cooldown_s=60.0, snapshot_path=path)
-        assert reloaded.should_rotate_on_429("a", None, now=t0 + 61.0)
-        assert not reloaded.should_rotate_on_429("a", None, now=t0 + 30.0)
+        assert reloaded.should_rotate_on_429("a", 30_000.0, now=t0 + 61.0)
+        assert not reloaded.should_rotate_on_429("a", 30_000.0, now=t0 + 30.0)
 
 
 def test_legacy_snapshot_without_epoch_recovers_cooldown() -> None:
@@ -728,7 +774,7 @@ def test_legacy_snapshot_without_epoch_recovers_cooldown() -> None:
             )
         reloaded = EgressCounters({"a": 500}, retry_cooldown_s=60.0, snapshot_path=path)
         # 1200s > 60s cooldown since the parsed failure time.
-        assert reloaded.should_rotate_on_429("a", None, now=t0)
+        assert reloaded.should_rotate_on_429("a", 30_000.0, now=t0)
 
 
 @respx.mock
@@ -1222,14 +1268,20 @@ async def test_failed_rotation_is_retried_without_traffic() -> None:
 
 @respx.mock
 @pytest.mark.asyncio
-async def test_timer_retry_respects_the_per_window_cap() -> None:
-    """A permanently broken ONT must not be rebooted all day."""
+async def test_failed_rotation_keeps_retrying_past_any_fixed_attempt_count() -> None:
+    """A broken ONT must converge, not stall at a fixed number of attempts.
+
+    The retry loop used to stop at ``MAX_ROTATIONS_PER_WINDOW`` (=5), which
+    meant a bucket whose ONT kept re-issuing the same IP was abandoned until
+    the 08:00 rollover. The cap is gone: pacing is the retry cooldown plus
+    the counters' hard-429 floor, so the loop keeps trying (2026-11-25: three
+    buckets hit the cap while benched and the gateway had no way left to get
+    a working IP).
+    """
 
     pool = make_pool("a")
     counters = EgressCounters({"a": 1_000_000}, retry_cooldown_s=0.01)
-    rotator = EgressRotator(
-        pool, counters, poll_s=0.01, timeout_s=0.05, max_rotations_per_window=2
-    )
+    rotator = EgressRotator(pool, counters, poll_s=0.01, timeout_s=0.05)
     mark_healthy_with_ip(pool)
     respx.post("http://a:10001/rotate").respond(
         json={"ok": True, "results": [{"ok": True, "ont": "x", "detail": ""}]}
@@ -1240,39 +1292,37 @@ async def test_timer_retry_respects_the_per_window_cap() -> None:
 
     first = rotator.request_rotation("a", trigger="threshold")
     assert first is not None
-    await asyncio.wait_for(first, timeout=5.0)  # failure #1 (rotations=1)
-    retry = rotator._retry_tasks.get("a")  # noqa: SLF001
-    assert retry is not None
-    await asyncio.wait_for(retry, timeout=5.0)
-    second = rotator._tasks.get("a")  # noqa: SLF001
-    assert second is not None
-    await asyncio.wait_for(second, timeout=5.0)  # failure #2 (rotations=2)
+    await asyncio.wait_for(first, timeout=5.0)
 
-    # Cap reached: the failure path must not schedule another retry.
-    await asyncio.sleep(0.08)
-    pending = rotator._retry_tasks.get("a")  # noqa: SLF001
-    assert pending is None or pending.done()
-    assert counters.counts("a").rotations == 2
+    # Each round: the timer retry fires and starts the next real attempt.
+    for _ in range(6):
+        retry = rotator._retry_tasks.get("a")  # noqa: SLF001 - test seam
+        assert retry is not None, "a failed attempt must always re-arm a retry"
+        await asyncio.wait_for(retry, timeout=5.0)
+        spawned = rotator._tasks.get("a")  # noqa: SLF001 - test seam
+        assert spawned is not None, "the timer retry must start a real attempt"
+        await asyncio.wait_for(spawned, timeout=5.0)
+
+    # Six failed attempts in one window: well past the old cap of five.
+    assert counters.counts("a").rotations >= 6
 
 
 @respx.mock
 @pytest.mark.asyncio
-async def test_request_rotation_enforces_the_cap_on_every_trigger() -> None:
-    """The per-window cap must bind the TRIGGER paths, not only retries.
+async def test_trigger_path_is_not_capped() -> None:
+    """No per-window cap on the trigger paths either.
 
-    2026-10-29: the cap lived only in the failed-retry loop, so with
-    ZEN_ROTATE_ON_HARD_429 a bucket whose rotations kept *succeeding*
-    re-armed its own trigger after every attempt (reset() clears the
-    triggered flag) and logged 6 rotations against a cap of 5 -- each fresh
-    IP 429'd again within minutes, i.e. exactly the reboot storm the cap
-    exists to prevent.
+    2026-10-29 hardening capped this so a *succeeding* rotation could not
+    reboot a bucket all day. The cap is now the wrong tool: rotations that
+    keep succeeding are exactly what the pool needs, and the hard-429 floor
+    (``HARD_ROTATE_MIN_INTERVAL_S``) already paces them. Leaving the cap in
+    place is what let ``pool_exhausted`` rotations be refused while the pool
+    was benched (2026-11-25 outage).
     """
 
     pool = make_pool("a")
     counters = EgressCounters({"a": 1_000_000}, retry_cooldown_s=0.01)
-    rotator = EgressRotator(
-        pool, counters, poll_s=0.01, timeout_s=0.05, max_rotations_per_window=2
-    )
+    rotator = EgressRotator(pool, counters, poll_s=0.01, timeout_s=0.05)
     mark_healthy_with_ip(pool)
     respx.post("http://a:10001/rotate").respond(
         json={"ok": True, "results": [{"ok": True, "ont": "x", "detail": ""}]}
@@ -1285,23 +1335,11 @@ async def test_request_rotation_enforces_the_cap_on_every_trigger() -> None:
         )
     )
 
-    first = rotator.request_rotation("a", trigger="hard_429")
-    assert first is not None
-    await asyncio.wait_for(first, timeout=5.0)  # success #1 (rotations=1)
-    second = rotator.request_rotation("a", trigger="hard_429")
-    assert second is not None
-    await asyncio.wait_for(second, timeout=5.0)  # success #2 (rotations=2)
-
-    # Cap reached: the trigger path must refuse now -- this is the regression.
-    third = rotator.request_rotation("a", trigger="hard_429")
-    assert third is None
-    assert counters.counts("a").rotations == 2
-
-    # Admin requests bypass the cap on purpose.
-    forced = rotator.request_rotation("a", trigger="admin", force=True)
-    assert forced is not None
-    await asyncio.wait_for(forced, timeout=5.0)
-    assert counters.counts("a").rotations == 3
+    for expected in range(1, 8):
+        task = rotator.request_rotation("a", trigger="pool_exhausted")
+        assert task is not None, "the pool must always be able to refresh an IP"
+        await asyncio.wait_for(task, timeout=5.0)
+        assert counters.counts("a").rotations == expected
 
 
 # ---------------------------------------------------------------------------
@@ -1384,3 +1422,77 @@ async def test_on_deadlock_ignores_buckets_without_ont_config() -> None:
 
     assert rotator.running("retired") is False
     assert rotator._tasks == {}  # noqa: SLF001
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-25 outage: the retired per-window rotation cap
+# ---------------------------------------------------------------------------
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_pool_exhausted_refresh_is_never_refused_by_an_attempt_count() -> None:
+    """The outage's direct cause: a benched pool that cannot obtain a new IP.
+
+    2026-11-25: all three buckets hard-429'd (each Retry-After pointed at the
+    next 08:00 reset, so the verdict looked real), the pool benched them for
+    the day, and every ``pool_exhausted`` refresh was refused because each
+    bucket had already spent its 5 rotations. Nothing could heal — the gateway
+    stayed on ``503 egress_pool_down`` until an operator forced a rotation by
+    hand, while the same addresses kept answering 200 within seconds
+    (measured: hard-429 -> next 200 on the SAME bucket was 1s / 4s / 8s in the
+    first three cases of the day).
+
+    So: a dead pool must always be able to ask for a new address, no matter how
+    many attempts already happened in this window.
+    """
+
+    pool = make_pool("a")
+    counters = EgressCounters({"a": 1_000_000}, retry_cooldown_s=0.01)
+    rotator = EgressRotator(pool, counters, poll_s=0.01, timeout_s=0.05)
+    mark_healthy_with_ip(pool)
+    respx.post("http://a:10001/rotate").respond(
+        json={"ok": True, "results": [{"ok": True, "ont": "x", "detail": ""}]}
+    )
+    ips = iter(f"117.95.231.{n}" for n in range(10, 200))
+    respx.get("http://a:10001/healthz").mock(
+        side_effect=lambda _r: httpx.Response(
+            200, json={"ready": True, "egress_ip": next(ips)}
+        )
+    )
+
+    # Ten refreshes in one window: double the retired cap, and every one of
+    # them must start. A dead pool has no alternative but to keep dialling.
+    for expected in range(1, 11):
+        task = rotator.request_rotation("a", trigger="pool_exhausted")
+        assert task is not None, (
+            "a pool with no usable bucket must always be able to refresh an IP"
+        )
+        await asyncio.wait_for(task, timeout=5.0)
+        assert counters.counts("a").rotations == expected
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_deadlock_escalates_even_when_the_window_reset_is_hours_away() -> None:
+    """A daily-shaped 429 that empties the pool must reach the rotator.
+
+    This is the trigger half of the 2026-11-25 outage: the verdict was
+    correctly classified, but the escalation that follows it was refused, so
+    the gateway sat on ``503 egress_pool_down`` instead of asking for a new
+    address (which historically heals in seconds — the same bucket answered
+    200 again 1s/4s/8s after three of that day's "daily" verdicts).
+    """
+
+    pool = make_pool("a")
+    counters = EgressCounters({"a": 1_000_000}, retry_cooldown_s=0.01)
+    rotator = EgressRotator(pool, counters, poll_s=0.01, timeout_s=0.05)
+    mark_healthy_with_ip(pool)
+    seen: list[tuple[str, ...]] = []
+    rotator.on_deadlock = lambda names, *, reason: seen.append(names)  # type: ignore[method-assign]
+
+    lease = await pool.acquire()
+    await pool.release(lease, ok=False, kind="http_429", retry_after_s=30_000.0)
+
+    assert seen, "the emptied pool must escalate to the rotator"
+    assert seen[0] == ("a",)

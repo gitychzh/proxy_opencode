@@ -5,6 +5,43 @@
 
 ## [Unreleased]
 
+### Fixed — 429 判决与轮换配额把池子锁死，网关彻底不可用（0.8.43，2026-11-25）
+
+用户报 `all free-tier egress buckets are unusable`，同一批 IP 上官方 OpenCode
+桌面端（2.0.22）却能正常对话。实测定性如下。
+
+**排除项（都做过对照，均不是原因）**：传输栈与 body 形状没问题——用网关完全
+相同的字节（bun + 同 headers + 同 body 渲染）经三个桶的 agent 直连上游，全部
+200；ECS 本机（全新 IP，从未服务过 Zen）连打 30 次全 200、第 39 次才首次 429。
+UA 版本（1.19.5 vs 2.0.22）与 `x-opencode-project`（`global` vs 随机 40-hex）
+做 2×2 对照，都无判别力。
+
+**真因一：`Retry-After` 声明的 8.5 小时是假的。** 182 条 429 里 180 条带
+`Retry-After`（指向次日 08:00，约 30,000s），旧代码据此判「日配额耗尽」并
+bench 到明天。但账本显示：同一个桶在「日配额」判决后**同一地址**再次 200 的
+间隔，最短 1 秒 / 4 秒 / 8 秒（n=63，中位 611s）。按 IP/UTC 日的额度不可能
+在 1 秒后自愈。三个桶每小时各有 50+ 次 200 与 50+ 次 429 并存，也印证是阵发。
+
+**真因二：换 IP 的每窗口 5 次配额让池子无法自愈。** 三个桶当天各自用满
+5 次轮换后，`pool_exhausted` 的换 IP 请求全部被 `rotation cap reached` 拒绝。
+于是「bench 到明天」+「换不了 IP」= 永久死锁，只能人工 `POST /admin/egress/rotate`
+才恢复。**该配额已彻底删除**——它无法区分「ONT 坏了」和「上游拒绝每个地址」，
+而池子全灭时唯一的出路就是继续换 IP。保留的风暴闸只有
+`ROTATION_RETRY_COOLDOWN_S`（失败重试冷却）与 `HARD_ROTATE_MIN_INTERVAL_S`
+（同桶硬 429 轮换下限）。
+
+**429 判据（owner 规则，2026-11-25）**：带指向窗口重置的 `Retry-After`
+（> 3600s）才是真额度耗尽，cordon 该地址并请求换 IP；没有该时间戳（缺失或
+很短）是瞬时限额，只降权几秒后重试，**不 cordon、不重启光猫**。旧代码把
+「header 缺失」也算日配额，会把在途丢失的 header 变成整日 bench。
+
+改动：删除 `MAX_ROTATIONS_PER_WINDOW` 及三处 cap 检查、`force` 参数；
+`EgressCounters.hard_quota(None)` 由 `True` 改为 `False`；池子的 429 分支按上式
+重写（瞬时→降权、阵发→45s 静默、日配额→capped cordon + 换 IP）。
+新增回归：`test_pool_exhausted_refresh_is_never_refused_by_an_attempt_count`、
+`test_deadlock_escalates_even_when_the_window_reset_is_hours_away`、
+`test_trigger_path_is_not_capped`、`test_headerless_429_is_demoted_not_cordoned_or_rotated`。
+
 ### Fixed — 网关「突然很慢」：轮换阈值把每个桶每 14 个请求重启一次（0.8.42，2026-11-24）
 
 线上症状：用户报「网关非常慢，跟两个小时前无法比」。实测结论分三层，只有第三层

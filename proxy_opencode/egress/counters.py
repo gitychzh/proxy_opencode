@@ -151,17 +151,29 @@ class EgressCounters:
         return next_window_reset(at) - 86400.0
 
     def hard_quota(self, retry_after_s: float | None) -> bool:
-        """True when a 429 classifies as per-IP daily exhaustion.
+        """True when a 429 is a REAL per-IP daily exhaustion.
 
-        ``Retry-After > 3600s`` is the classic signal. A missing
-        Retry-After counts as exhaustion too (measured 2026-10-16: the
-        upstream free tier's quota 429 can ship without the header;
-        that day's three cordons all had ``retry_after_s: null``).
-        Soft throttling carries a short Retry-After (≤ 3600s).
+        Operator-stated rule (2026-11-25), and the one the data supports: the
+        real quota answer carries a ``Retry-After`` pointing at the next
+        08:00 CST window reset (tens of thousands of seconds), and *only* that
+        answer is cured by a new IP. A 429 with NO usable Retry-After is a
+        momentary throttle: retrying the same address a moment later simply
+        works.
+
+        Evidence for the split (2026-11-25 production): a bucket answered 200
+        six seconds before a hard 429, a 45s-paced probe produced
+        200/429/200/429/200 on ONE address, and each bucket logged 50+ 200s
+        alongside 50+ 429s in the same hour. A per-IP daily allowance cannot
+        behave like that, so those 429s were momentary — yet the old classifier
+        treated a MISSING header as exhaustion and benched the bucket until
+        the next day.
+
+        The 3600s threshold distinguishes the daily reset (~30k s) from a
+        short throttle; anything at or below it is momentary.
         """
 
         if retry_after_s is None:
-            return True
+            return False
         return retry_after_s > self._hard
 
     def _rotation_available(self, rec: BucketCounts, ts: float) -> bool:

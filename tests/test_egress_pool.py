@@ -286,7 +286,8 @@ async def test_429_cordons_until_next_window_reset_when_cap_is_off() -> None:
     state = pool._states[0]
     state.healthy = True
     lease = await pool.acquire()
-    await pool.release(lease, ok=False, kind="http_429")
+    await pool.release(lease, ok=False, kind="http_429", retry_after_s=30_000.0
+    )
     snap = state.snapshot(time.monotonic())
     assert snap["cordoned"] is True
     assert "free_quota" in str(snap["cordon_reason"])
@@ -331,7 +332,8 @@ async def test_quota_cordoned_bucket_is_skipped_then_returns_after_deadline() ->
     a, b = pool._states
     lease = await pool.acquire()
     assert lease.name == "a"
-    await pool.release(lease, ok=False, kind="http_429")
+    await pool.release(lease, ok=False, kind="http_429", retry_after_s=30_000.0
+    )
     # while "a" is quota-cordoned, the healthy "b" is preferred
     lease = await pool.acquire()
     assert lease.name == "b"
@@ -477,7 +479,8 @@ async def test_quota_cordon_lifted_when_isp_changes_ip(tmp_path) -> None:  # typ
     state.healthy = True
     state.egress_ip = "3.3.3.3"
     lease = await pool.acquire()
-    await pool.release(lease, ok=False, kind="http_429")
+    await pool.release(lease, ok=False, kind="http_429", retry_after_s=30_000.0
+    )
     assert state.cordoned(time.monotonic()) is True
     read, cleanup = _capture_events(tmp_path)
     try:
@@ -514,7 +517,8 @@ async def test_quota_cordon_lifted_for_out_of_prefix_ip_change(tmp_path) -> None
     state.healthy = True
     state.egress_ip = "3.3.3.3"
     lease = await pool.acquire()
-    await pool.release(lease, ok=False, kind="http_429")
+    await pool.release(lease, ok=False, kind="http_429", retry_after_s=30_000.0
+    )
     read, cleanup = _capture_events(tmp_path)
     try:
         respx.get("http://agent1:10001/healthz").respond(
@@ -539,7 +543,8 @@ async def test_quota_cordon_not_lifted_when_probe_not_ready(tmp_path) -> None:  
     state.healthy = True
     state.egress_ip = "3.3.3.3"
     lease = await pool.acquire()
-    await pool.release(lease, ok=False, kind="http_429")
+    await pool.release(lease, ok=False, kind="http_429", retry_after_s=30_000.0
+    )
     read, cleanup = _capture_events(tmp_path)
     try:
         respx.get("http://agent1:10001/healthz").respond(
@@ -636,7 +641,8 @@ async def test_expired_cordon_not_lifted_by_ip_change(tmp_path) -> None:  # type
     state.healthy = True
     state.egress_ip = "3.3.3.3"
     lease = await pool.acquire()
-    await pool.release(lease, ok=False, kind="http_429")
+    await pool.release(lease, ok=False, kind="http_429", retry_after_s=30_000.0
+    )
     assert state.cordoned(time.monotonic()) is True
     # Let the deadline lapse without clearing the recorded reason — exactly
     # what a naturally expired cordon looks like to the probe.
@@ -920,13 +926,15 @@ async def test_repeated_429_reports_one_cordon_transition(tmp_path) -> None:  # 
 
 @respx.mock
 @pytest.mark.asyncio
-async def test_soft_429_cordons_for_retry_after_not_the_whole_day(
+async def test_short_retry_after_429_demotes_instead_of_cordoning(
     tmp_path,  # type: ignore[no-untyped-def]
 ) -> None:
-    """A short Retry-After is a burst throttle, not a burned daily quota.
+    """A short Retry-After is a momentary throttle: demote, do not bench.
 
-    Benching the bucket until UTC midnight for a 60s throttle cost it the
-    rest of the day's capacity.
+    Owner rule (2026-11-25): only a Retry-After pointing at the 08:00 window
+    reset means the allowance is gone. Anything shorter clears on its own, so
+    benching the bucket (historically until UTC midnight) threw away the rest
+    of the day's capacity for a few seconds of throttling.
     """
 
     pool = make_pool("a")
@@ -936,12 +944,13 @@ async def test_soft_429_cordons_for_retry_after_not_the_whole_day(
     try:
         lease = await pool.acquire()
         await pool.release(lease, ok=False, kind="http_429", retry_after_s=60.0)
-        assert state.cordon_reason.startswith("free_quota_soft")
-        remaining = state.cordon_remaining_s(time.monotonic())
-        assert 25.0 <= remaining <= 65.0
+        assert state.cordon_reason == ""
+        assert state.cordoned(time.monotonic()) is False
+        assert state.cooling_down(time.monotonic()) is True
         assert seconds_to_window_reset() > 3000.0  # sanity: window is hours away
-        cordons = [e for e in read() if e["event"] == "cordon"]
-        assert cordons[0]["cordon_reason"] == "free_quota_soft"
+        events = [e["event"] for e in read()]
+        assert "cordon" not in events
+        assert "egress_cooldown" in events
     finally:
         cleanup()
 
@@ -1050,25 +1059,25 @@ async def test_hard_429_cordon_lifts_on_the_first_200() -> None:
 
 
 @pytest.mark.asyncio
-async def test_soft_throttle_cordon_lifts_on_200(tmp_path) -> None:  # type: ignore[no-untyped-def]
-    """A short-Retry-After throttle is also cleared by a 200, and says so."""
+async def test_momentary_429_demotion_is_cleared_by_the_next_200() -> None:
+    """One 200 ends the momentary-throttle demotion immediately.
+
+    A demoted bucket stays a legal candidate, so it is the first pick again as
+    soon as it answers — no cordon deadline to sit out.
+    """
 
     pool = make_pool("a")
     state = pool._states[0]  # noqa: SLF001
     state.healthy = True
     verdict = await pool.acquire()
-    retest = await pool.acquire()
     await pool.release(verdict, ok=False, kind="http_429", retry_after_s=30.0)
-    assert state.cordon_reason.startswith("free_quota_soft")
+    assert state.cooling_down(time.monotonic()) is True
+    assert state.cordoned(time.monotonic()) is False
 
-    read, cleanup = _capture_events(tmp_path)
-    try:
-        await pool.release(retest, ok=True)
-        lifted = [e for e in read() if e["event"] == "cordon_lifted"]
-        assert lifted and lifted[0]["reason"] == "request_ok"
-        assert lifted[0]["cordon_reason"] == "free_quota_soft"
-    finally:
-        cleanup()
+    retest = await pool.acquire()
+    await pool.release(retest, ok=True)
+    assert state.cooling_down(time.monotonic()) is False
+    assert state.cordoned(time.monotonic()) is False
 
 
 @pytest.mark.asyncio

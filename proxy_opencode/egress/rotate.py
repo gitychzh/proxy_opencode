@@ -39,14 +39,16 @@ ROTATE_TIMEOUT_S = 420.0
 ROTATE_POLL_S = 10.0
 HTTP_TIMEOUT_S = 30.0
 
-# Timer-driven retries per window after a failed attempt (cap on
-# ``BucketCounts.rotations``, which counts every attempt). Paces a broken
-# ONT/agent to at most this many reboots per day while still converging:
-# 2026-10-29 cc9 burned its quota, its one rotation failed (ISP re-issued
-# the same IP), and without a retry loop the bucket sat cordoned until the
-# 08:00 rollover — the cordon stops the request flow, so no release event
-# can ever re-arm the triggers (the retry must not depend on traffic).
-MAX_ROTATIONS_PER_WINDOW = 5
+# A failed rotation is retried on a timer (the cordon stops request flow, so
+# no release event can re-arm the triggers). The retry is paced by
+# ``ROTATION_RETRY_COOLDOWN_S`` and by the per-bucket hard-429 floor — those
+# two are the only storm guards; there is deliberately NO per-window cap on
+# rotation attempts. A cap cannot tell "the ONT is broken" from "the upstream
+# keeps rejecting every address we get", and when it fills up while the pool
+# is benched the gateway has no way left to obtain a working IP (2026-11-25:
+# all three buckets hit the cap of 5 while hard-429s benched them for the
+# day, after which every ``pool_exhausted`` rotation was refused and the
+# gateway stayed down until an operator forced a rotation by hand).
 
 
 @dataclass
@@ -94,7 +96,6 @@ class EgressRotator:
         timeout_s: float = ROTATE_TIMEOUT_S,
         poll_s: float = ROTATE_POLL_S,
         rotate_on_hard_429: bool = False,
-        max_rotations_per_window: int = MAX_ROTATIONS_PER_WINDOW,
     ) -> None:
         self._pool = pool
         self._counters = counters
@@ -109,7 +110,6 @@ class EgressRotator:
         self._rotate_on_hard_429 = rotate_on_hard_429
         self._timeout_s = timeout_s
         self._poll_s = poll_s
-        self._max_rotations = max(1, int(max_rotations_per_window))
         # One rotation task per bucket at a time; a trigger fired while one
         # is already running is a no-op (the trigger re-arms via counters).
         self._tasks: dict[str, asyncio.Task[RotationOutcome]] = {}
@@ -172,15 +172,15 @@ class EgressRotator:
           until the next window rolls over at 08:00). The token budget is
           the primary guard: the upstream meters tokens, and 166 calls
           were enough to burn an IP's whole day (2026-10-28).
-        * upstream 429 whose Retry-After classifies as per-IP daily
-          quota exhaustion (measured boundary: > 3600s, or no
-          Retry-After header at all — both, 2026-10-16 measurement)
-          → immediate rotation, bypassing the threshold, at most one
-          per window per bucket; a FAILED attempt may be retried after
-          the counters' retry cooldown so a transient ONT/agent problem
-          does not block IP resets for the rest of the day. Soft
-          throttles (< 3600s, with a short Retry-After) keep the plain
-          pool cordon and do not rotate.
+        * upstream 429 whose Retry-After points at the next 08:00 window
+          reset (> 3600s) → immediate rotation, bypassing the threshold, at
+          most one per window per bucket; a FAILED attempt may be retried
+          after the counters' retry cooldown so a transient ONT/agent
+          problem does not block IP resets for the rest of the day.
+          A 429 with NO Retry-After, or a short one, is a momentary throttle
+          (owner rule, 2026-11-25): the pool demotes the bucket for a few
+          seconds and the retry walk simply tries again — no cordon, no
+          reboot.
         """
 
         if ok:
@@ -248,22 +248,20 @@ class EgressRotator:
     # ------------------------------------------------------------ triggering
 
     def request_rotation(
-        self, name: str, *, trigger: str, force: bool = False
+        self, name: str, *, trigger: str
     ) -> asyncio.Task[RotationOutcome] | None:
         """Start one rotation for ``name`` (at most one task per bucket).
 
-        Returns the task, or None when the bucket has no ONT configured,
-        a rotation is already running, or the per-window rotation cap is
-        reached (``force=True`` bypasses the cap — admin API only). The
-        cap is enforced HERE, on every trigger path: it used to live only
-        in the failed-retry loop, so with ``ZEN_ROTATE_ON_HARD_429`` a
-        bucket whose rotations kept *succeeding* re-armed its own trigger
-        after every attempt and the per-window cap never applied (measured
-        2026-10-29: mobile/cc9 logged 6 rotations against a cap of 5 —
-        each fresh IP 429'd again within minutes, so the storm guard the
-        cap exists for was effectively off). Non-rotatable buckets are
-        rejected outright (e.g. the ECS host itself runs an agent but must
-        never reboot anything).
+        Returns the task, or None when the bucket has no ONT configured or a
+        rotation is already running. There is no per-window attempt cap: the
+        storm guards are ``ROTATION_RETRY_COOLDOWN_S`` (paces a failing ONT)
+        and ``HARD_ROTATE_MIN_INTERVAL_S`` (floor between hard-429 rotations
+        of the same bucket), both enforced in the counters. A cap was tried
+        and removed — once it filled while the pool was benched, every
+        ``pool_exhausted`` request was refused and the gateway could not
+        obtain a working IP at all (2026-11-25 outage). Non-rotatable buckets
+        are rejected outright (e.g. the ECS host runs an agent but must never
+        reboot anything).
         """
 
         if not self.rotatable(name):
@@ -275,24 +273,6 @@ class EgressRotator:
         if self.running(name):
             logger.info(
                 "rotation already running", extra={"egress": name, "trigger": trigger}
-            )
-            return None
-        if not force and self._counters.counts(name).rotations >= self._max_rotations:
-            logger.warning(
-                "rotation cap reached for this window; refusing (admin "
-                "requests bypass the cap)",
-                extra={
-                    "egress": name,
-                    "trigger": trigger,
-                    "rotations": self._counters.counts(name).rotations,
-                    "cap": self._max_rotations,
-                },
-            )
-            EVENTS.emit(
-                "rotation_retry_skipped",
-                egress=name,
-                reason="cap",
-                rotations=self._counters.counts(name).rotations,
             )
             return None
         EVENTS.emit("rotation_requested", egress=name, trigger=trigger)
@@ -392,20 +372,6 @@ class EgressRotator:
         keeps a broken ONT from being rebooted all day.
         """
 
-        rec = self._counters.counts(name)
-        if rec.rotations >= self._max_rotations:
-            logger.warning(
-                "rotation retry cap reached for this window; waiting for "
-                "the 08:00 rollover",
-                extra={"egress": name, "rotations": rec.rotations},
-            )
-            EVENTS.emit(
-                "rotation_retry_skipped",
-                egress=name,
-                reason="cap",
-                rotations=rec.rotations,
-            )
-            return
         pending = self._retry_tasks.get(name)
         if pending is not None and not pending.done():
             return
@@ -421,8 +387,6 @@ class EgressRotator:
         # A successful concurrent attempt or a window rollover (fresh
         # record, last_rotation_ok=None) means there is nothing to retry.
         if rec.last_rotation_ok is not False:
-            return
-        if rec.rotations >= self._max_rotations:
             return
         logger.warning(
             "retrying failed egress rotation (timer-driven, traffic-"
