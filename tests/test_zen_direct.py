@@ -787,6 +787,29 @@ async def test_done_is_always_the_last_event_even_when_upstream_sends_it() -> No
     assert b'"finish_reason":"stop"' in out
 
 
+@pytest.mark.asyncio
+async def test_content_after_upstream_done_is_not_dropped() -> None:
+    """Withholding ``[DONE]`` must not swallow frames that follow it.
+
+    The relay re-emits the terminator last, so a naive "stop relaying at
+    ``[DONE]``" would silently truncate an upstream that keeps sending
+    content after it. Losing answer text is worse than odd ordering.
+    """
+
+    sse = (
+        b'data: {"id":"z4","choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n'
+        b"data: [DONE]\n\n"
+        b'data: {"id":"z4","choices":[{"index":0,"delta":{"content":"!"}}]}\n\n'
+    )
+    relay = _relay_from_sse(sse)
+    out = b"".join([c async for c in relay.chunks()])
+
+    assert b'"content":"!"' in out, out
+    events = [ln for ln in out.split(b"\n") if ln.startswith(b"data:")]
+    assert events[-1] == b"data: [DONE]"
+    assert sum(1 for ln in events if ln.strip() == b"data: [DONE]") == 1
+
+
 async def _one_chunk(sse: bytes):
     yield sse
 

@@ -154,6 +154,7 @@ class StreamRelay:
         pending = b""
         saw_finish = False
         saw_done = False
+        skip_separator = False
         last_id = b""
         last_model = b""
 
@@ -292,17 +293,22 @@ class StreamRelay:
                 *lines, pending = (pending + chunk).split(b"\n")
                 for line in lines:
                     scan_line(line)
-                    if saw_done:
-                        # Nothing may follow the terminator; drop the rest.
-                        continue
                     if line.strip() == b"data: [DONE]":
+                        # Withhold the terminator itself (re-emitted below as
+                        # the very last event) together with its own blank
+                        # separator line, so the normal path stays BYTE-EXACT
+                        # and nothing is appended behind the terminator.
                         saw_done = True
+                        skip_separator = True
                         continue
+                    if skip_separator and not line.strip():
+                        # The blank line that framed the withheld terminator.
+                        continue
+                    skip_separator = False
                     yield line + b"\n"
             if pending:
                 scan_line(pending)
-                if not saw_done:
-                    yield pending
+                yield pending
         finally:
             await resp.aclose()
         # Classify a normal end BEFORE synthesising: the yields below can
