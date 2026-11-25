@@ -153,7 +153,17 @@ def rename_collisions(
     """
 
     reserved = tool_names(builtins)
+    # original -> alias, used to rewrite the client's HISTORICAL tool_calls.
+    # First declaration wins: if a client declares `bash` twice, a past call
+    # to `bash` cannot be attributed to either declaration, so the first alias
+    # (the stable one) is the only sane choice.
     mapping: dict[str, str] = {}
+    # (original, alias) for EVERY renamed tool, in declaration order. The
+    # reverse map is built from THIS, not from `mapping`: keying it by the
+    # original name lets a second declaration overwrite the first one's entry,
+    # so the earlier alias ends up unrestorable and a model call to it hands
+    # the client a name it never declared (measured 2026-11-25).
+    renames: list[tuple[str, str]] = []
     out_tools: list[dict[str, Any]] = []
     # Every name already spoken for: the builtins, and every tool the client
     # itself declared. The renamed alias must avoid BOTH, otherwise a client
@@ -173,17 +183,18 @@ def rename_collisions(
                 new_name = f"client_{name}_{suffix}"
                 suffix += 1
             taken.add(new_name)
-            mapping[name] = new_name
+            mapping.setdefault(name, new_name)
+            renames.append((name, new_name))
             tool = json.loads(json.dumps(tool))
             if isinstance(tool.get("function"), dict):
                 tool["function"]["name"] = new_name
             else:
                 tool["name"] = new_name
         out_tools.append(tool)
-    if not mapping:
+    if not renames:
         return out_tools, messages
 
-    _RESTORE.set({v: k for k, v in mapping.items()})
+    _RESTORE.set({alias: orig for orig, alias in renames})
 
     out_msgs: list[dict[str, Any]] = []
     for msg in messages:

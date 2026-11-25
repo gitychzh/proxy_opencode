@@ -155,3 +155,33 @@ def test_rename_steps_past_several_taken_aliases():
     assert len(names) == len(set(names)), f"duplicate tool names: {names}"
     assert "client_bash_3" in names
     assert restore_map() == {"client_bash_3": "bash"}
+
+
+def test_every_renamed_declaration_is_restorable():
+    """A client declaring the same builtin name TWICE must restore both aliases.
+
+    Regression (0.8.51): the reverse map was built from a dict keyed by the
+    ORIGINAL name, so the second declaration overwrote the first one's entry.
+    The aliases were unique (good) but only the last one was reversible, so a
+    model calling the first alias handed the client a name it never declared.
+    """
+    from proxy_opencode.upstreams.zen.tools import restore_map
+
+    tools, _ = rename_collisions(
+        [_tool("bash"), _tool("bash")], [], builtin_tools()
+    )
+    names = [t["function"]["name"] for t in tools]
+
+    assert len(names) == len(set(names)), f"duplicate tool names: {names}"
+    renamed = [n for n in names if n.startswith("client_bash")]
+    assert len(renamed) == 2
+    assert restore_map() == {renamed[0]: "bash", renamed[1]: "bash"}
+
+    # And the historical call rewrite still lands on the FIRST alias, so a
+    # past `bash` call keeps pointing at a tool that is in `tools`.
+    _, msgs = rename_collisions(
+        [_tool("bash"), _tool("bash")],
+        [{"role": "assistant", "tool_calls": [{"function": {"name": "bash"}}]}],
+        builtin_tools(),
+    )
+    assert msgs[0]["tool_calls"][0]["function"]["name"] == renamed[0]

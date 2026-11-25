@@ -5,6 +5,24 @@
 
 ## [Unreleased]
 
+### Fixed — 同名工具重复声明时反向映射只剩最后一个别名（0.8.52，2026-11-25）
+
+0.8.51 让别名避开已占用名字，消除了重名，但反向映射仍由 `{原名: 别名}` 的字典
+倒推——客户端把同一个内置名**声明两次**时，第二次覆盖第一次的条目，于是别名虽然
+唯一（`client_bash` / `client_bash_2`），却只有最后一个是可还原的：
+
+```
+names:   ['client_bash', 'client_bash_2']
+restore: {'client_bash_2': 'bash'}     # client_bash 不可还原
+```
+
+模型调 `client_bash`，网关原样交给客户端——一个它从没声明过的名字，调用被丢弃。
+
+改为单独记录 `(原名, 别名)` 列表，反向映射从**列表**构建，每个别名都登记；
+历史 `tool_calls` 的改写仍以**首个**声明为准（同名调用无法归属到某一次声明）。
+回归测试 `test_every_renamed_declaration_is_restorable`（回滚即复现
+`restore == {'client_bash_2': 'bash'}`）。
+
 ### Fixed — 工具名改写撞上客户端已有的 `client_*` 名字（0.8.51，2026-11-25）
 
 形状门要求内置工具名齐全，所以客户端自己的 `bash` 会被改名为 `client_bash`。
