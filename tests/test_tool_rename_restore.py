@@ -112,3 +112,46 @@ def test_no_collision_leaves_body_untouched():
         body["choices"][0]["message"]["tool_calls"][0]["function"]["name"]
         == (before["choices"][0]["message"]["tool_calls"][0]["function"]["name"])
     )
+
+
+def _tool(name: str) -> dict[str, object]:
+    return {"type": "function", "function": {"name": name, "parameters": {}}}
+
+
+def test_rename_avoids_a_name_the_client_already_uses():
+    """A client tool may already be called `client_bash`.
+
+    Regression (0.8.51): the alias was a fixed `client_<name>`, so a client
+    declaring BOTH `bash` and `client_bash` produced two tools named
+    `client_bash` — a duplicate the upstream cannot disambiguate — and the
+    reverse map (`client_bash` -> `bash`) then rewrote the model's call to the
+    client's OWN `client_bash` into `bash`, i.e. a different tool than the one
+    requested.
+    """
+    from proxy_opencode.upstreams.zen.tools import restore_map
+
+    tools, _ = rename_collisions(
+        [_tool("bash"), _tool("client_bash")], [], builtin_tools()
+    )
+    names = [t["function"]["name"] for t in tools]
+
+    assert len(names) == len(set(names)), f"duplicate tool names: {names}"
+    assert "client_bash" in names, "the client's own tool keeps its name"
+    assert "client_bash_2" in names, "the alias must step aside"
+    # Only the alias is reversible; the client's own name must be untouched.
+    assert restore_map() == {"client_bash_2": "bash"}
+
+
+def test_rename_steps_past_several_taken_aliases():
+    from proxy_opencode.upstreams.zen.tools import restore_map
+
+    tools, _ = rename_collisions(
+        [_tool("bash"), _tool("client_bash"), _tool("client_bash_2")],
+        [],
+        builtin_tools(),
+    )
+    names = [t["function"]["name"] for t in tools]
+
+    assert len(names) == len(set(names)), f"duplicate tool names: {names}"
+    assert "client_bash_3" in names
+    assert restore_map() == {"client_bash_3": "bash"}

@@ -155,10 +155,24 @@ def rename_collisions(
     reserved = tool_names(builtins)
     mapping: dict[str, str] = {}
     out_tools: list[dict[str, Any]] = []
+    # Every name already spoken for: the builtins, and every tool the client
+    # itself declared. The renamed alias must avoid BOTH, otherwise a client
+    # that declares `bash` and `client_bash` ends up with two tools called
+    # `client_bash` — the upstream sees a duplicate name, and the reverse map
+    # (`client_bash` -> `bash`) then rewrites calls to the client's OWN
+    # `client_bash` into `bash`, i.e. the model's call is restored to a
+    # different tool than the one it asked for (measured 2026-11-25).
+    taken = set(reserved) | {n for t in client_tools for n in tool_names([t])}
     for tool in client_tools:
         name = next(iter(tool_names([tool])), "")
         if name and name in reserved:
             new_name = f"client_{name}"
+            # Deterministic disambiguation: client_bash, client_bash_2, ...
+            suffix = 2
+            while new_name in taken:
+                new_name = f"client_{name}_{suffix}"
+                suffix += 1
+            taken.add(new_name)
             mapping[name] = new_name
             tool = json.loads(json.dumps(tool))
             if isinstance(tool.get("function"), dict):

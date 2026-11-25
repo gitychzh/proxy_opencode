@@ -5,6 +5,24 @@
 
 ## [Unreleased]
 
+### Fixed — 工具名改写撞上客户端已有的 `client_*` 名字（0.8.51，2026-11-25）
+
+形状门要求内置工具名齐全，所以客户端自己的 `bash` 会被改名为 `client_bash`。
+别名是**固定**的，于是客户端**同时**声明 `bash` 和 `client_bash` 时，两个工具
+都叫 `client_bash`：
+
+- 上游收到重名工具，无法区分（实际执行哪一个取决于上游实现）；
+- 更糟的是反向映射 `client_bash -> bash` 把**客户端自己那个 `client_bash`**
+  的调用也改写成 `bash`——模型要调 A 工具，客户端执行的是 B 工具。
+
+改为在取名时避开**所有已占用的名字**（内置集 + 客户端全部工具名），冲突时
+确定性递增：`client_bash` → `client_bash_2` → `client_bash_3`。反向映射只登记
+真正的别名，客户端原名不受影响。
+
+回归测试 `test_rename_avoids_a_name_the_client_already_uses`、
+`test_rename_steps_past_several_taken_aliases`（回滚到固定别名即复现
+`['client_bash','client_bash','client_bash_2']`）。
+
 ### Fixed — Anthropic 路由交错工具调用丢参数（0.8.50，2026-11-25）
 
 `/v1/messages` 的流式转换器同时只能开一个 content block（Anthropic 协议如此），
