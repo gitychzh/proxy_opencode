@@ -5,6 +5,28 @@
 
 ## [Unreleased]
 
+### Fixed — 同一 SSE 流内 completion id 分裂（0.8.45，2026-11-25）
+
+opencode 经 `:3113` 报 `Invalid oc3113/openai-compatible-chat stream event`，
+整轮 turn 失败。根因不在主链，而在**兜底链**：`proxy_wb` 的流式中继会在中途
+换号重试（`sse.go` 明确写着「不同流分裂的帧允许各自 id」），于是**同一个 200 OK
+SSE 响应体里出现两个 `chatcmpl-*` id**。OpenAI 线协议要求一条响应的所有 chunk
+共用同一个 `id`，严格客户端（opencode）据此判定协议违规并中止。
+
+实测（2026-11-25，生产 `:3113`，14 次请求）：**8 次（57%）响应含两个不同 id**；
+同一时间窗兜底占 27/135 ≈ 20% 请求。直连 `:3114` 与主链 `zen-direct` 的流都是
+单 id，只有经过 `:3113` 兜底拼接的流会分裂——所以修复放在网关出口。
+
+新增 `sse_mask.pin_stream_id()`：**首个出现的 id 胜出**，其后每个 chunk 的顶层
+`id` 重写为它；`[DONE]`、注释行与非 JSON 行原样透传，内容/顺序/终止帧零改动。
+实现上刻意**解析 JSON 而非字节正则**——chunk 里还有
+`choices[].delta.tool_calls[].id`（客户端下一轮要回传的调用 id），用正则改会把
+工具调用改坏。`routes/_render.py:streaming()` 统一包一层，三条协议路由
+（chat / responses / anthropic）一次覆盖。
+
+回归测试 `tests/test_stream_id_pinning.py`（8 条，含真实分裂样本、tool_call id
+不被改、跨 TCP 分包、非 JSON 行透传、提前 aclose 释放上游）。
+
 ### Changed — 429 只剩一条规则，闸门全部删除（0.8.44，2026-11-25）
 
 用户要求「代码再次精简，把计算 token 与请求次数的判断闸门也取消，只做日志记录

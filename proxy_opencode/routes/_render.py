@@ -24,6 +24,7 @@ from typing import Any, AsyncIterator
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..config import Settings
+from ..sse_mask import pin_stream_id
 from ..upstreams.failover import fallback_headers, fallback_note
 from ._pipeline import ChatCall, fallback_log_fields, relay_stream
 
@@ -59,11 +60,18 @@ def streaming(
     *,
     extra_headers: dict[str, str],
 ) -> StreamingResponse:
-    """Serve a converted SSE stream through the shared lifecycle relay."""
+    """Serve a converted SSE stream through the shared lifecycle relay.
+
+    Every stream is wrapped in :func:`pin_stream_id` first: the backup chain
+    can splice two upstream streams into one body, and a response whose chunks
+    disagree about its own ``id`` is rejected outright by strict clients
+    (opencode: "Invalid ... stream event"). Pinning here covers all three
+    protocol routes at once, whatever the adapter below did.
+    """
 
     return StreamingResponse(
         relay_stream(
-            chunks,
+            pin_stream_id(chunks),
             usage_holder,
             lambda status, usage=None: call.log(logger, status, usage),
             request_id=call.request_id,

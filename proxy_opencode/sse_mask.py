@@ -1,6 +1,6 @@
-"""SSE stream rewriting: scrub upstream model names out of relayed chunks.
+"""SSE stream rewriting: scrub upstream model names, pin the completion id.
 
-Two leaks are handled here:
+Three rewrites happen here:
 
 1. `"model": "<id>"` at the top level of every chunk — rewritten to the
    public model id.
@@ -8,14 +8,20 @@ Two leaks are handled here:
    (observed live 2026-09-30: `{"role":"assistant","content":"OK","name":"Space Bunny"}`).
    That field is not part of the OpenAI chat-delta contract, and leaving it
    in defeats model masking just as surely as an unmasked `model` field.
+3. the top-level `"id"` — pinned to the first id of the response, because the
+   backup chain can splice two upstream streams into one body (see
+   :func:`pin_stream_id`). A response whose chunks disagree about its own id
+   is a protocol violation and opencode rejects it outright.
 
-Both are rewritten at the byte level (no JSON re-serialisation) so the
+1 and 2 are rewritten at the byte level (no JSON re-serialisation) so the
 passthrough stays faithful, and line-buffered so payloads split across TCP
-chunks are handled correctly.
+chunks are handled correctly. 3 parses the chunk, because a byte regex would
+also hit `choices[].delta.tool_calls[].id` and break tool calling.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, AsyncIterator
 
@@ -43,7 +49,12 @@ def rewrite_sse_line(
     public_model: str,
     patterns: list[tuple[re.Pattern[bytes], bytes]] | None = None,
 ) -> bytes:
-    """Rewrite the model / leaked-name / renamed-tool fields of one SSE line."""
+    """Rewrite the model / leaked-name / renamed-tool fields of one SSE line.
+
+    The completion ``id`` is NOT handled here — see :func:`pin_stream_id`,
+    which needs per-response state (the first id seen) and therefore cannot be
+    a pure per-line function.
+    """
     if not line.startswith(b"data:"):
         return line
     if b'"model"' in line:
@@ -54,6 +65,100 @@ def rewrite_sse_line(
                 line = pat.sub(repl, line)
         line = _scrub_leaked_name(line)
     return line
+
+
+def _payload_of(line: bytes) -> bytes | None:
+    """The JSON payload of one SSE data line, or ``None`` for anything else."""
+
+    if not line.startswith(b"data:"):
+        return None
+    payload = line[5:].strip()
+    if not payload or payload == b"[DONE]":
+        return None
+    return payload
+
+
+def _top_level_id(line: bytes) -> str | None:
+    """The TOP-LEVEL completion ``id`` of one chunk, or ``None``.
+
+    Deliberately a JSON parse, not a byte regex: a chunk also carries
+    ``choices[].delta.tool_calls[].id`` (the per-call id the client must echo
+    back on the next turn). Rewriting those to the completion id would corrupt
+    tool calling, so only the object's own ``id`` may be touched.
+    """
+
+    payload = _payload_of(line)
+    if payload is None or b'"id"' not in payload:
+        return None
+    try:
+        obj = json.loads(payload)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    value = obj.get("id")
+    return value if isinstance(value, str) and value else None
+
+
+def _repin(line: bytes, pinned: str) -> bytes:
+    """Rewrite one chunk's top-level ``id`` to ``pinned`` (everything else kept)."""
+
+    payload = _payload_of(line)
+    if payload is None:
+        return line
+    try:
+        obj = json.loads(payload)
+    except (ValueError, UnicodeDecodeError):
+        return line
+    if not isinstance(obj, dict) or obj.get("id") == pinned:
+        return line
+    obj["id"] = pinned
+    return b"data: " + json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
+async def pin_stream_id(chunks: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    """Force every chunk of one SSE response to carry the SAME completion id.
+
+    Why this exists (measured 2026-11-25, production :3113):
+
+    The backup chain (``proxy_wb``) can splice two upstream streams into one
+    client response — its own mid-stream retry picks a new upstream account
+    after the head was already committed — and the second stream carries its
+    own ``chatcmpl-*`` id. Measured over 14 production requests: 8 responses
+    (57%) contained TWO distinct ids, in one 200 OK SSE body. OpenAI's wire
+    contract says every chunk of a response shares one ``id``; a client that
+    enforces it (opencode) aborts the turn with
+    ``Invalid oc3113/openai-compatible-chat stream event``.
+
+    The gateway is the one component that can hold that contract whatever a
+    downstream hop does, so the FIRST id seen wins and later chunks are
+    rewritten to it. ``[DONE]``, comments and non-JSON lines pass through
+    untouched; content, ordering and the terminator are unchanged.
+    """
+
+    pinned: str | None = None
+    buffer = b""
+    try:
+        async for chunk in chunks:
+            if not chunk:
+                continue
+            buffer += chunk
+            while b"\n" in buffer:
+                line, buffer = buffer.split(b"\n", 1)
+                if pinned is None:
+                    pinned = _top_level_id(line)
+                yield (_repin(line, pinned) if pinned else line) + b"\n"
+        if buffer:
+            if pinned is None:
+                pinned = _top_level_id(buffer)
+            yield _repin(buffer, pinned) if pinned else buffer
+    finally:
+        aclose = getattr(chunks, "aclose", None)
+        if aclose is not None:
+            try:
+                await aclose()
+            except Exception:  # pragma: no cover - teardown must not mask exit
+                pass
 
 
 def _restore_patterns(mapping: dict[str, str]) -> list[tuple[re.Pattern[bytes], bytes]]:
