@@ -757,6 +757,40 @@ def _relay_from_sse(sse: bytes) -> StreamRelay:
     return StreamRelay(httpx.Response(200, content=gen()), {})
 
 
+@pytest.mark.asyncio
+async def test_done_is_always_the_last_event_even_when_upstream_sends_it() -> None:
+    """``[DONE]`` must stay the final event when a usage frame is synthesised.
+
+    Production shape (measured 2026-11-25): the backup chain answers without a
+    usage frame, so the relay synthesises one AFTER relaying the upstream's
+    own ``[DONE]`` — putting an event behind the terminator. Strict clients
+    (opencode) treat that exactly like a split completion id.
+    """
+
+    sse = (
+        b'data: {"id":"z3","choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n'
+        b'data: {"id":"z3","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+        b"data: [DONE]\n\n"
+    )
+    relay = StreamRelay(
+        httpx.Response(200, content=_one_chunk(sse)),
+        {},
+        estimate_prompt=lambda: 42,
+    )
+    out = b"".join([c async for c in relay.chunks()])
+
+    events = [ln for ln in out.split(b"\n") if ln.startswith(b"data:")]
+    assert events[-1] == b"data: [DONE]", events[-1]
+    assert sum(1 for ln in events if ln.strip() == b"data: [DONE]") == 1
+    # the synthesised usage frame is still delivered — just before the terminator
+    assert b'"estimated": true' in out or b'"estimated":true' in out
+    assert b'"finish_reason":"stop"' in out
+
+
+async def _one_chunk(sse: bytes):
+    yield sse
+
+
 CUT_SSE = (
     b'data: {"id":"z9","created":1,"model":"big-pickle","choices":[{"index":0,'
     b'"delta":{"role":"assistant","content":"partial an"}}]}\n\n'

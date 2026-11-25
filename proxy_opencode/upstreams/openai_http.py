@@ -278,12 +278,31 @@ class StreamRelay:
                 # finish markers live on lines that carry neither "usage" nor
                 # "finish_reason", and a skipped line means a missed terminal
                 # chunk or a lost completion id for the synthesised tail.
+                #
+                # Lines are re-emitted one at a time (not the raw chunk) so the
+                # upstream's ``[DONE]`` can be WITHHELD: it is the terminator
+                # and must stay the last event on the wire, but the frames
+                # synthesised below (truncation / usage estimate) are produced
+                # only after the loop. Relaying ``[DONE]`` verbatim would put
+                # them after the terminator — a second protocol violation of
+                # the same family as a split completion id, and one the backup
+                # chain hits on every answer (it never sends a usage frame).
+                # Byte fidelity is preserved: every line is re-emitted with the
+                # newline that separated it.
                 *lines, pending = (pending + chunk).split(b"\n")
                 for line in lines:
                     scan_line(line)
-                yield chunk
+                    if saw_done:
+                        # Nothing may follow the terminator; drop the rest.
+                        continue
+                    if line.strip() == b"data: [DONE]":
+                        saw_done = True
+                        continue
+                    yield line + b"\n"
             if pending:
                 scan_line(pending)
+                if not saw_done:
+                    yield pending
         finally:
             await resp.aclose()
         # Classify a normal end BEFORE synthesising: the yields below can
@@ -344,8 +363,9 @@ class StreamRelay:
                 "usage": usage,
             }
             yield f"data: {json.dumps(frame, ensure_ascii=False)}\n\n".encode()
-        if not saw_done:
-            yield b"data: [DONE]\n\n"
+        # Always the last event, whether the upstream sent one or not: the
+        # terminator was withheld above so nothing can follow it.
+        yield b"data: [DONE]\n\n"
 
 
 class OpenAIHttpAdapter:

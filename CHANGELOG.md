@@ -5,6 +5,24 @@
 
 ## [Unreleased]
 
+### Fixed — `[DONE]` 之后又追加事件（0.8.46，2026-11-25）
+
+同一天在同一处（`upstreams/openai_http.py:StreamRelay`）发现的**同族**协议违规：
+中继把上游的 `data: [DONE]` 原样转发出去之后，才继续追加自己合成的
+truncation / usage 帧——于是**终止符不再是流的最后一个事件**。严格客户端
+（opencode）对此的反应与 id 分裂相同：判协议违规、中止整轮。
+
+兜底链**每一次**回答都会命中：`proxy_wb` 不回流式 usage 帧，而网关在
+「没有 usage 且能估算 prompt」时会补一帧 `estimated: true`（这是 0.8.35 的
+有意行为，客户端才看得见上下文占用）。主链不受影响，因为 Zen 自己会带 usage
+帧——生产 `:3113` 实测 3/3 次 `[DONE]` 都在最后，符合预期。
+
+改法：中继改为**逐行**再发送（不再原样转发整个 chunk），`[DONE]` 被**扣留**，
+由网关在合成帧之后统一作为最后一个事件发出。字节保真不受影响——每一行都用
+原来的分隔换行再发出去。
+
+回归测试 `tests/test_zen_direct.py::test_done_is_always_the_last_event_even_when_upstream_sends_it`。
+
 ### Fixed — 同一 SSE 流内 completion id 分裂（0.8.45，2026-11-25）
 
 opencode 经 `:3113` 报 `Invalid oc3113/openai-compatible-chat stream event`，
