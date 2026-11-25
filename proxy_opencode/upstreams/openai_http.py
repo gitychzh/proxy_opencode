@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import secrets
 import time
 from typing import Any, AsyncGenerator, AsyncIterator, Awaitable, Callable, Protocol
@@ -20,9 +19,6 @@ from ..config import Settings
 from ..model_profile import estimate_completion_tokens, estimate_upstream_tokens
 
 logger = logging.getLogger("proxy_opencode.stream")
-
-_CHUNK_ID_RE = re.compile(rb'"id":"([^"]+)"')
-_CHUNK_MODEL_RE = re.compile(rb'"model":"([^"]+)"')
 
 # Stream end outcomes, passed to the close hook exactly once when the relay
 # finishes, however it finishes:
@@ -158,13 +154,9 @@ class StreamRelay:
         last_id = b""
         last_model = b""
 
-        def count_delta(payload: bytes) -> None:
+        def count_delta(data: Any) -> None:
             """Price the generated text of one delta (completion accounting)."""
 
-            try:
-                data = json.loads(payload)
-            except Exception:
-                return
             if not isinstance(data, dict):
                 return
             choices = data.get("choices")
@@ -202,28 +194,52 @@ class StreamRelay:
             if payload == b"[DONE]":
                 saw_done = True
                 return
-            if b'"id":"' in stripped:
-                match = _CHUNK_ID_RE.search(stripped)
-                if match:
-                    last_id = match.group(1)
-            if not last_model and b'"model":"' in stripped:
-                match = _CHUNK_MODEL_RE.search(stripped)
-                if match:
-                    last_model = match.group(1)
-            if b"usage" in stripped:
-                try:
-                    data = json.loads(payload)
-                except Exception:
-                    data = None
-                if isinstance(data, dict) and data.get("usage"):
+            # Parse ONCE and read every field off the object. Two byte-regex
+            # bugs lived here until 0.8.48:
+            #
+            #   1. the patterns were spelled `"id":"..."` — compact JSON only —
+            #      while any standard encoder (Python's `json.dumps`, and the
+            #      backup chain's re-serialisation) writes `"id": "..."` with a
+            #      space. The match silently failed, `last_id` stayed empty, and
+            #      the synthesised usage frame fell back to a FRESH
+            #      `chatcmpl-zen-*` — a second completion id inside one
+            #      response, i.e. exactly the protocol violation that broke
+            #      opencode (measured 2026-11-25). `model` failed the same way
+            #      and shipped as `""`.
+            #   2. `search` takes the FIRST match anywhere in the line, and the
+            #      backup chain emits `{"choices":[...],"id":"..."}` with the
+            #      top-level id LAST. A chunk carrying
+            #      `delta.tool_calls[].id` therefore recorded the *tool call* id
+            #      as the completion id.
+            #
+            # Reading `obj["id"]` off the parsed object fixes both by
+            # construction. The parse was already happening for any line with
+            # `usage` or `delta` (i.e. nearly all of them), so this is not a
+            # new cost.
+            try:
+                data = json.loads(payload)
+            except (ValueError, UnicodeDecodeError):
+                data = None
+            if isinstance(data, dict):
+                value = data.get("id")
+                if isinstance(value, str) and value:
+                    last_id = value.encode("utf-8")
+                if not last_model:
+                    value = data.get("model")
+                    if isinstance(value, str) and value:
+                        last_model = value.encode("utf-8")
+                if data.get("usage"):
                     self.usage_holder["usage"] = data["usage"]
-            if b'"delta"' in stripped:
-                count_delta(payload)
-            # A terminal chunk carries a non-null finish_reason. Zen emits
-            # compact JSON (`"finish_reason":"stop"` / `"finish_reason":null`),
-            # so the quoted-value form is a conservative signal: missing a
-            # real finish chunk would only duplicate a harmless terminator,
-            # while a false positive would relabel a completed stream.
+                if b'"delta"' in stripped:
+                    count_delta(data)
+                for choice in data.get("choices") or []:
+                    if isinstance(choice, dict) and choice.get("finish_reason"):
+                        saw_finish = True
+                return
+            # Unparseable data line: fall back to the conservative byte scan.
+            # A terminal chunk carries a non-null finish_reason, and missing a
+            # real one would only duplicate a harmless terminator while a
+            # false positive would relabel a completed stream.
             if b'"finish_reason":"' in stripped or b'"finish_reason": "' in stripped:
                 saw_finish = True
 

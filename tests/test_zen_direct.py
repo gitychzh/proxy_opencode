@@ -810,6 +810,77 @@ async def test_content_after_upstream_done_is_not_dropped() -> None:
     assert sum(1 for ln in events if ln.strip() == b"data: [DONE]") == 1
 
 
+@pytest.mark.asyncio
+async def test_synthesised_frame_reuses_id_from_spaced_json() -> None:
+    """The completion id must be read from JSON, not a compact-only byte regex.
+
+    Regression (0.8.48): the scan matched `"id":"..."` with no space after the
+    colon. Every standard encoder — Python's `json.dumps`, and the backup
+    chain's re-serialisation — writes `"id": "..."`, so the match failed,
+    `last_id` stayed empty and the synthesised usage frame invented a fresh
+    `chatcmpl-zen-*`. That is a SECOND completion id in one response: the very
+    violation that aborted opencode turns.
+    """
+
+    sse = (
+        b'data: {"id": "chatcmpl-up-1", "model": "glm-5.3-flash", '
+        b'"choices":[{"index":0,"delta":{"content":"hi"}}]}\n\n'
+        b'data: {"id": "chatcmpl-up-1", "model": "glm-5.3-flash", '
+        b'"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+    )
+    relay = StreamRelay(
+        httpx.Response(200, content=_one_chunk(sse)),
+        {},
+        estimate_prompt=lambda: 7,
+    )
+    out = b"".join([c async for c in relay.chunks()])
+
+    ids = {
+        json.loads(ln[5:])["id"]
+        for ln in out.split(b"\n")
+        if ln.startswith(b"data:") and ln[5:].strip() not in (b"", b"[DONE]")
+    }
+    assert ids == {"chatcmpl-up-1"}, ids
+    assert b"chatcmpl-zen-" not in out
+    # the model must survive too: the same regex failed and shipped `""`
+    assert b'"model": "glm-5.3-flash"' in out or b'"model":"glm-5.3-flash"' in out
+
+
+@pytest.mark.asyncio
+async def test_tool_call_id_is_never_mistaken_for_the_completion_id() -> None:
+    """The top-level `id` must not be read from `delta.tool_calls[].id`.
+
+    Regression (0.8.48): the backup chain emits
+    `{"choices":[...],"id":"..."}` with the top-level id LAST, and the old
+    `search` took the first match anywhere in the line — so a tool-call chunk
+    recorded `call_abc` as the completion id and the synthesised frame
+    inherited it.
+    """
+
+    sse = (
+        b'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,'
+        b'"id":"call_abc","type":"function","function":{"name":"read",'
+        b'"arguments":"{}"}}]},"finish_reason":null}],"id":"chatcmpl-real",'
+        b'"object":"chat.completion.chunk"}\n\n'
+        b'data: {"choices":[{"index":0,"delta":{"content":"done"},'
+        b'"finish_reason":"stop"}],"id":"chatcmpl-real"}\n\n'
+    )
+    relay = StreamRelay(
+        httpx.Response(200, content=_one_chunk(sse)),
+        {},
+        estimate_prompt=lambda: 7,
+    )
+    out = b"".join([c async for c in relay.chunks()])
+
+    payloads = [
+        json.loads(ln[5:]) for ln in out.split(b"\n")
+        if ln.startswith(b"data:") and ln[5:].strip() not in (b"", b"[DONE]")
+    ]
+    assert {p["id"] for p in payloads} == {"chatcmpl-real"}
+    # the tool call id itself is untouched
+    assert b"call_abc" in out
+
+
 async def _one_chunk(sse: bytes):
     yield sse
 

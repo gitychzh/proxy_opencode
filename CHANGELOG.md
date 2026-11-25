@@ -5,6 +5,29 @@
 
 ## [Unreleased]
 
+### Fixed — 中继用字节正则读 id，漏读后自造第二个 id（0.8.48，2026-11-25）
+
+**这才是 id 分裂的真正源头**，0.8.45 的 `pin_stream_id()` 只是在下游把症状按住。
+`StreamRelay.scan_line()` 用两条字节正则（`"id":"..."` / `"model":"..."`）从 chunk
+里取字段，有两个独立缺陷：
+
+1. **只认紧凑 JSON**。正则要求冒号后紧跟引号，而任何标准编码器（Python 的
+   `json.dumps`、兜底链 `proxy_wb` 的重新序列化）都写 `"id": "..."`——**中间有空格**。
+   匹配静默失败 → `last_id` 为空 → 合成的 usage 帧退回全新
+   `chatcmpl-zen-<hex>`，**同一条响应里出现第二个 completion id**，正是让 opencode
+   中止的违规。`model` 同样匹配失败并以 `""` 发出（生产抓包可见 `"model": ""`）。
+2. **`search` 取行内第一个匹配**，而 `proxy_wb` 的 `normalizeFrame` 把顶层 `id`
+   放在 `choices` **之后**。带 tool_calls 的 chunk 因此把
+   `delta.tool_calls[].id`（调用 id）当成了 completion id。
+
+改为**解析一次 JSON**，从对象上读 `id` / `model` / `usage` / `finish_reason` /
+delta 计价，两个缺陷从构造上消失。解析本来就在带 `usage` 或 `delta` 的行上发生
+（几乎是每一行），因此没有新增开销；解析失败的行仍走原来的保守字节扫描。
+
+回归测试 `test_synthesised_frame_reuses_id_from_spaced_json`、
+`test_tool_call_id_is_never_mistaken_for_the_completion_id`（均验证过：回滚到旧
+逻辑即失败，且精确复现 `chatcmpl-zen-*` 额外 id）。
+
 ### Fixed — 扣留 `[DONE]` 时不得丢弃其后的内容（0.8.47，2026-11-25）
 
 0.8.46 的收尾过于激进：中继一旦看到 `[DONE]` 就丢弃后面**所有**行。合规上游不会
