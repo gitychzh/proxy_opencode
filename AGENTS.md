@@ -97,6 +97,14 @@ opencode 1.19.4 客户端协议）；另保留 `opencode-serve`（驱动本机�
   `choices: []` + `estimated: true`，客户端才看得见上下文占用。注意 DSH 的
   `session.v4.jsonl` 里 `usage.inputTokens` **恒为 0**（所有会话、所有 provider
   都一样），那是它的日志口径，不能用它判断 provider 有没有报 usage。
+- **SSE 线协议两条硬约束**（0.8.45/0.8.46，均由 opencode 报
+  `Invalid oc3113/openai-compatible-chat stream event` 追出）：①**一条响应的所有
+  chunk 必须共用同一个 `id`**——兜底链 `proxy_wb` 会在中途换号重试并拼接两条流，
+  实测生产 8/14（57%）响应含两个 id，网关用 `sse_mask.pin_stream_id()` 首个 id
+  胜出兜住（**解析 JSON 而非字节正则**，否则会改坏
+  `choices[].delta.tool_calls[].id`）；②**`data: [DONE]` 必须是最后一个事件**——
+  中继曾把上游的 `[DONE]` 原样转发后才补合成帧，现改为逐行再发送、扣留 `[DONE]`
+  由网关最后统一发出（兜底链每次命中，因它不回流式 usage）。
 - **真实配额（429 `FreeUsageLimitError`）**：按**出口 IP / UTC 日**计量成功调用，
   UTC0 重置（额度小，数十发 200 量级即见烧穿；`Retry-After` 指向 UTC0）。传输
   失败、TLS EOF、超时、403 **不烧额度**，不得据此判断配额。
