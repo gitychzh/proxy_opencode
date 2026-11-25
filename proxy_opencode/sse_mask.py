@@ -25,7 +25,14 @@ import json
 import re
 from typing import Any, AsyncIterator
 
-_MODEL_FIELD = re.compile(rb'("model"\s*:\s*")[^"]*(")')
+# The body of a JSON string, escapes included. `[^"]*` looks equivalent and is
+# not: it stops at the first quote INSIDE an escape sequence, so a value
+# containing `\"` was truncated mid-string and the rewrite produced invalid
+# JSON (measured 2026-11-25 — the client sees a parse error, not a masked
+# model). Every value pattern below must use this instead.
+_STR = rb'(?:[^"\\]|\\.)*'
+
+_MODEL_FIELD = re.compile(rb'("model"\s*:\s*")' + _STR + rb'(")')
 
 # A tool/function name can never contain whitespace, so a `name` value with a
 # space in it is always the leaked upstream model display name. The first two
@@ -33,9 +40,9 @@ _MODEL_FIELD = re.compile(rb'("model"\s*:\s*")[^"]*(")')
 # valid; the third handles the key being the ONLY member of its object
 # (`{"name":"Space Bunny"}`) by emptying the value instead — removal there
 # would leave `{}` anyway, and emptying is always shape-safe.
-_LEAKY_NAME_TRAILING = re.compile(rb',\s*"name"\s*:\s*"[^"]*\s[^"]*"')
-_LEAKY_NAME_LEADING = re.compile(rb'"name"\s*:\s*"[^"]*\s[^"]*"\s*,')
-_LEAKY_NAME_BARE = re.compile(rb'"name"\s*:\s*"[^"]*\s[^"]*"')
+_LEAKY_NAME_TRAILING = re.compile(rb',\s*"name"\s*:\s*"' + _STR + rb'\s' + _STR + rb'"')
+_LEAKY_NAME_LEADING = re.compile(rb'"name"\s*:\s*"' + _STR + rb'\s' + _STR + rb'"\s*,')
+_LEAKY_NAME_BARE = re.compile(rb'"name"\s*:\s*"' + _STR + rb'\s' + _STR + rb'"')
 
 
 def _scrub_leaked_name(line: bytes) -> bytes:

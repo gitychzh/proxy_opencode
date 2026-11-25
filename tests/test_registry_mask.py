@@ -83,6 +83,45 @@ def test_rewrite_sse_line_masks_model_field():
     assert b"big-pickle" not in out
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        r"has \"quote\" inside",
+        r"ends with a backslash \\",
+        r"back\\slash and \"quote\"",
+        r"plain",
+    ],
+)
+def test_rewrite_sse_line_handles_escaped_quotes(value: str) -> None:
+    """A value containing an escaped quote must not corrupt the JSON.
+
+    Regression (0.8.49): the value pattern was `[^"]*`, which stops at the
+    quote inside `\\"` — the rewrite then produced
+    `"model":"public"quote\\" inside"`, i.e. invalid JSON. The client fails to
+    parse the chunk instead of receiving a masked model. The same pattern
+    family scrubs `delta.name`, which is a free-form provider display name and
+    can legitimately contain quotes.
+    """
+
+    body = {"id": "x", "model": value, "choices": []}
+    out = rewrite_sse_line(b"data: " + json.dumps(body).encode(), "public-model")
+
+    payload = json.loads(out[5:])  # must not raise
+    assert payload["model"] == "public-model"
+    assert value not in out.decode() or value == "plain"
+
+
+def test_rewrite_sse_line_handles_escaped_quotes_in_leaked_name() -> None:
+    body = {
+        "id": "x",
+        "choices": [{"index": 0, "delta": {"content": "hi", "name": 'Space "Bunny"'}}],
+    }
+    out = rewrite_sse_line(b"data: " + json.dumps(body).encode(), "public-model")
+
+    payload = json.loads(out[5:])  # must not raise
+    assert payload["choices"][0]["delta"] == {"content": "hi"}
+
+
 def test_rewrite_sse_line_scrubs_leaked_delta_name_trailing():
     """Live 2026-09-30: Zen puts the upstream model display name in
     `delta.name`; the old masking only rewrote `model`, so it leaked."""

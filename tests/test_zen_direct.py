@@ -881,6 +881,31 @@ async def test_tool_call_id_is_never_mistaken_for_the_completion_id() -> None:
     assert b"call_abc" in out
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sse",
+    [
+        b'data: {"id":"z5","choices":[{"delta":{"content":"x"}}]}\n\ndata: [DONE]\n\n',
+        b'data: {"id":"z5","choices":[{"delta":{"content":"x"}}]}\n\ndata: [DONE]\n',
+        b'data: {"id":"z5","choices":[{"delta":{"content":"x"}}]}\n\ndata: [DONE]',
+        b'data: {"id":"z5","choices":[{"delta":{"content":"x"}}]}\n\n',
+    ],
+)
+async def test_exactly_one_done_however_the_upstream_ends(sse: bytes) -> None:
+    """Exactly one `[DONE]`, always last — including a terminator with no newline.
+
+    Regression (0.8.47): a stream ending in `data: [DONE]` with NO trailing
+    newline leaves the terminator in the leftover buffer, so it was relayed
+    verbatim *and* the canonical one was appended — two terminators in one
+    response, the mirror image of the bug 0.8.46 fixed.
+    """
+
+    relay = _relay_from_sse(sse)
+    out = b"".join([c async for c in relay.chunks()])
+    assert out.count(b"[DONE]") == 1, out
+    assert out.rstrip().endswith(b"data: [DONE]"), out
+
+
 async def _one_chunk(sse: bytes):
     yield sse
 

@@ -5,6 +5,27 @@
 
 ## [Unreleased]
 
+### Fixed — 掩码正则遇到转义引号会产出非法 JSON（0.8.49，2026-11-25）
+
+`sse_mask` 的取值模式写成 `[^"]*`，它**不认转义**：值里出现 `\"` 时正则会停在
+转义内的那个引号上，改写结果变成
+`"model":"public-model"quote\" inside"` —— **非法 JSON**，客户端解析整个 chunk
+失败（不是掩码失效，是直接坏帧）。`delta.name` 用的是同一族模式，而那是厂商
+目录里的自由文本展示名，完全可能带引号。
+
+改为 `(?:[^"\\]|\\.)*`（真正的 JSON 字符串体），四个模式统一。回归测试
+`test_rewrite_sse_line_handles_escaped_quotes`（4 个取值）与
+`test_rewrite_sse_line_handles_escaped_quotes_in_leaked_name`；回滚到旧正则即
+复现 `JSONDecodeError`。同时确认真实工具名（如 `read`）仍不被误删。
+
+### Fixed — `[DONE]` 无尾换行时会重复（0.8.47 回归，同日修）
+
+0.8.46/47 改为扣留 `[DONE]` 后，**流在 `data: [DONE]` 处结束且没有尾随换行**
+时，终止符留在残余缓冲里被原样发出，末尾又补一个规范终止符——一条响应两个
+`[DONE]`，正是 0.8.46 所修 bug 的镜像。回归测试
+`test_exactly_one_done_however_the_upstream_ends` 覆盖四种结尾形态（`\n\n` /
+`\n` / 无换行 / 根本没有 `[DONE]`）。
+
 ### Fixed — 中继用字节正则读 id，漏读后自造第二个 id（0.8.48，2026-11-25）
 
 **这才是 id 分裂的真正源头**，0.8.45 的 `pin_stream_id()` 只是在下游把症状按住。

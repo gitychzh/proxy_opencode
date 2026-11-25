@@ -324,7 +324,12 @@ class StreamRelay:
                     yield line + b"\n"
             if pending:
                 scan_line(pending)
-                yield pending
+                # A stream that ends mid-line (no trailing newline) leaves the
+                # terminator in `pending`. It must be withheld like any other:
+                # relaying it here AND emitting the canonical one below put TWO
+                # `[DONE]` events on the wire (measured 0.8.47 regression).
+                if pending.strip() != b"data: [DONE]":
+                    yield pending
         finally:
             await resp.aclose()
         # Classify a normal end BEFORE synthesising: the yields below can
