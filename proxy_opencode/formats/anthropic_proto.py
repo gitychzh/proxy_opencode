@@ -242,6 +242,10 @@ class _AnthropicStreamState:
         self.think_buf = ""
         # chat tool-call index -> block bookkeeping
         self.tool_blocks: dict[int, dict[str, Any]] = {}
+        # Anthropic allows only ONE open content block at a time, so exactly
+        # one tool call can stream live; every other tool call is buffered and
+        # emitted complete at end-of-stream. See the tool branch below.
+        self.live_tool: int | None = None
         self.usage: dict[str, Any] | None = None
         self.finish_reason: str | None = None
 
@@ -358,6 +362,7 @@ async def stream_anthropic_events(
                         "name": "",
                         "started": False,
                         "block_index": -1,
+                        "args": "",
                     }
                     st.tool_blocks[idx] = slot
                 fn = tc_delta.get("function") or {}
@@ -367,35 +372,47 @@ async def stream_anthropic_events(
                 # amended afterwards.
                 if fn.get("name") and not slot["started"]:
                     slot["name"] += str(fn["name"])
+                # Buffer every fragment: the argument text is needed in full by
+                # the end-of-stream flush for any tool that did not stream live.
+                if fn.get("arguments"):
+                    slot["args"] += str(fn["arguments"])
                 # Open the block lazily, on the first argument fragment. This
                 # keeps accumulating the name for as long as possible so
                 # content_block_start never goes out with a partial or empty
                 # name; a tool that never receives arguments is flushed at
                 # end-of-stream below.
+                #
+                # ONLY ONE tool call may stream live (0.8.50): Anthropic allows
+                # a single open content block at a time, so opening a second
+                # tool block CLOSES the first. Any later fragment of the first
+                # call would then be addressed to an already-closed block —
+                # measured 2026-11-25: an interleaved `read`+`grep` pair sent
+                # `{"pa` to block 0, closed it, then delivered the remaining
+                # `th":"x"}` to that dead block, so the tool arguments arrived
+                # truncated and the client could not run the tool. Every other
+                # call is therefore buffered and emitted complete at
+                # end-of-stream, which loses nothing.
                 if not slot["started"] and fn.get("arguments"):
-                    async for ev in close_open_block():
-                        yield ev
-                    slot["block_index"] = st.next_block()
-                    st.open_type = "tool"
-                    slot["started"] = True
-                    yield _event(
-                        "content_block_start",
-                        {
-                            "index": slot["block_index"],
-                            "content_block": {
-                                "type": "tool_use",
-                                "id": slot["id"],
-                                "name": slot["name"],
-                                "input": {},
+                    if st.live_tool is None:
+                        async for ev in close_open_block():
+                            yield ev
+                        slot["block_index"] = st.next_block()
+                        st.open_type = "tool"
+                        slot["started"] = True
+                        st.live_tool = idx
+                        yield _event(
+                            "content_block_start",
+                            {
+                                "index": slot["block_index"],
+                                "content_block": {
+                                    "type": "tool_use",
+                                    "id": slot["id"],
+                                    "name": slot["name"],
+                                    "input": {},
+                                },
                             },
-                        },
-                    )
-                if slot["started"] and fn.get("arguments"):
-                    # NOTE: when an upstream interleaves argument fragments of
-                    # two already-open tool calls, Anthropic has no way to
-                    # express two open blocks at once; SDKs accumulate deltas
-                    # by `index`, so routing the delta to its own block index
-                    # is the least-lossy behaviour.
+                        )
+                if slot["started"] and st.live_tool == idx and fn.get("arguments"):
                     yield _event(
                         "content_block_delta",
                         {
@@ -410,26 +427,40 @@ async def stream_anthropic_events(
     async for ev in close_open_block():
         yield ev
 
-    # Tool slots that never received a name or arguments (degenerate upstream
-    # deltas) still get an empty block so the emitted content list matches the
-    # upstream's tool_calls count.
-    for slot in st.tool_blocks.values():
-        if not slot["started"]:
-            slot["block_index"] = st.next_block()
-            slot["started"] = True
+    # Every tool call that did not stream live is emitted here, complete. This
+    # is also the fallback for slots that never received a name or arguments
+    # (degenerate upstream deltas): they still get an empty block so the
+    # emitted content list matches the upstream's tool_calls count.
+    for idx in sorted(st.tool_blocks):
+        slot = st.tool_blocks[idx]
+        if slot["started"]:
+            continue
+        slot["block_index"] = st.next_block()
+        slot["started"] = True
+        yield _event(
+            "content_block_start",
+            {
+                "index": slot["block_index"],
+                "content_block": {
+                    "type": "tool_use",
+                    "id": slot["id"],
+                    "name": slot["name"],
+                    "input": {},
+                },
+            },
+        )
+        if slot["args"]:
             yield _event(
-                "content_block_start",
+                "content_block_delta",
                 {
                     "index": slot["block_index"],
-                    "content_block": {
-                        "type": "tool_use",
-                        "id": slot["id"],
-                        "name": slot["name"],
-                        "input": {},
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": slot["args"],
                     },
                 },
             )
-            yield _event("content_block_stop", {"index": slot["block_index"]})
+        yield _event("content_block_stop", {"index": slot["block_index"]})
 
     usage = _chat_usage(st.usage)
     finish = st.finish_reason or "stop"

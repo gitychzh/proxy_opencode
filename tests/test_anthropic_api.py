@@ -380,6 +380,63 @@ async def test_stream_anthropic_two_tool_calls_get_distinct_blocks():
 
 
 @pytest.mark.asyncio
+async def test_stream_anthropic_interleaved_tool_args_are_not_lost():
+    """Interleaved argument fragments must not be addressed to a closed block.
+
+    Regression (0.8.50): Anthropic allows ONE open content block at a time, so
+    opening a second tool block closes the first. The second call's fragments
+    used to be routed to its own (still unopened) slot, but the FIRST call's
+    remaining fragments were addressed to a block that had already been
+    closed — measured: an interleaved `read`+`grep` pair delivered `{"pa` to
+    block 0, closed it, then sent `th":"x"}` to that dead block, so the client
+    assembled truncated tool arguments and could not run the tool.
+
+    The fix streams one tool call live and buffers the rest, emitting them
+    complete at end-of-stream. Every delta must land on an OPEN block, and
+    every call's arguments must parse.
+    """
+    chunks = _sse_bytes(
+        [
+            {"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "call_a", "function": {"name": "read", "arguments": '{"pa'}},
+            ]}}]},
+            {"choices": [{"delta": {"tool_calls": [
+                {"index": 1, "id": "call_b", "function": {"name": "grep", "arguments": '{"q":'}},
+            ]}}]},
+            {"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "function": {"arguments": 'th":"x"}'}},
+            ]}}]},
+            {"choices": [{"delta": {"tool_calls": [
+                {"index": 1, "function": {"arguments": '"y"}'}},
+            ]}}]},
+            {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+        ]
+    )
+    events = await _collect_events(chunks)
+
+    opened: set[int] = set()
+    args: dict[int, str] = {}
+    names: dict[int, str] = {}
+    closed_before_delta: list[int] = []
+    for name, data in events:
+        if name == "content_block_start":
+            opened.add(data["index"])
+            names[data["index"]] = data["content_block"]["name"]
+        elif name == "content_block_stop":
+            opened.discard(data["index"])
+        elif name == "content_block_delta" and data["delta"]["type"] == "input_json_delta":
+            idx = data["index"]
+            if idx not in opened:
+                closed_before_delta.append(idx)
+            args[idx] = args.get(idx, "") + data["delta"]["partial_json"]
+
+    assert closed_before_delta == [], f"deltas addressed to closed blocks: {closed_before_delta}"
+    assert names == {0: "read", 1: "grep"}
+    assert json.loads(args[0]) == {"path": "x"}
+    assert json.loads(args[1]) == {"q": "y"}
+
+
+@pytest.mark.asyncio
 async def test_content_block_stop_carries_only_index():
     """The Anthropic spec puts just type+index on content_block_stop."""
     chunks = _sse_bytes(
