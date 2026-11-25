@@ -451,6 +451,39 @@ async def test_post_fails_fast_when_no_headers(tmp_path: Path, monkeypatch) -> N
     assert "before response headers" in str(excinfo.value)
 
 
+async def test_cancelled_header_wait_kills_the_forwarder(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Cancelling the header wait must not orphan the bun child.
+
+    Regression (0.8.53): only TimeoutError/OSError were handled around the
+    META wait, so a CancelledError (the client hung up while the upstream was
+    still thinking — the slowest window of a request) left the forwarder
+    running with nobody reading it, holding the egress hop open until its own
+    300s AbortController fired. Measured 2026-11-25: neither killed nor
+    reaped.
+    """
+
+    import asyncio
+
+    transport = _transport(tmp_path)
+
+    class _Hanging(_FakeProcess):
+        async def readline(self) -> bytes:
+            await asyncio.sleep(30.0)
+            return b""
+
+    proc = _Hanging(b"", [])
+    _install_spawn(monkeypatch, proc)
+    task = asyncio.create_task(transport.post(**_post_kwargs()))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert proc.killed, "the forwarder child was left running after cancellation"
+    assert proc.returncode is not None, "the forwarder child was never reaped"
+
+
 async def test_header_deadline_never_exceeds_whole_request_budget(
     tmp_path: Path, monkeypatch
 ) -> None:

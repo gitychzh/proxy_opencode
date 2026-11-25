@@ -5,6 +5,23 @@
 
 ## [Unreleased]
 
+### Fixed — 等响应头时被取消，bun 子进程既不 kill 也不 reap（0.8.53，2026-11-25）
+
+`BunTransport.post()` 只在等 META 行处捕获 `TimeoutError`/`OSError`。
+`CancelledError` 不在其中，于是这条路径上的取消直接穿出函数：
+
+- 子进程继续跑，stdout/stderr 无人读取，把**出口那一跳**一直占着，
+  直到 forward.ts 自己的 300s `AbortController` 到点（实测：取消后
+  `killed=False`、`returncode=None`）；
+- 客户端断连正好最容易落在这一段——等上游首字节是全请求最慢的窗口。
+
+改为把 META 解析也挪进 `try`，用 `except BaseException` 兜底：
+协议故障与 `CancelledError` 一律先 `_terminate()`（kill + 有界 reap）再
+原样抛出。真实子进程端到端验证：取消后 `/proc/<pid>` 已消失（非僵尸）。
+
+回归测试 `test_cancelled_header_wait_kills_the_forwarder`（回滚即复现
+`assert proc.killed` 失败）。
+
 ### Fixed — 同名工具重复声明时反向映射只剩最后一个别名（0.8.52，2026-11-25）
 
 0.8.51 让别名避开已占用名字，消除了重名，但反向映射仍由 `{原名: 别名}` 的字典

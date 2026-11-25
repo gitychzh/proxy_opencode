@@ -208,19 +208,28 @@ class BunTransport:
                 proc.stderr.readline(),
                 timeout=deadline,
             )
+            if not meta_line.startswith(_META_PREFIX_BYTES):
+                raise BunTransportError("bun forwarder died before META")
+            meta = _parse_meta(meta_line)
+            if meta["status"] == 0:
+                raise BunTransportError(str(meta.get("error") or "bun fetch failed"))
         except (TimeoutError, OSError) as exc:
             await self._terminate(proc)
             raise BunTransportError(
                 f"bun forwarder stuck before response headers "
                 f"({type(exc).__name__}, budget {deadline:.0f}s)"
             ) from exc
-        if not meta_line.startswith(_META_PREFIX_BYTES):
+        except BaseException:
+            # Covers every other exit from the block — a protocol fault above,
+            # and CancelledError. Cancellation lands here more often than it
+            # looks: the header wait is the SLOWEST window of a request (the
+            # client hangs up while the upstream is still thinking), and the
+            # forwarder was left running with nobody to read it, holding the
+            # egress hop open until its own 300s AbortController fired
+            # (measured 2026-11-25: the child outlived the cancelled attempt,
+            # neither killed nor reaped).
             await self._terminate(proc)
-            raise BunTransportError("bun forwarder died before META")
-        meta = _parse_meta(meta_line)
-        if meta["status"] == 0:
-            await self._terminate(proc)
-            raise BunTransportError(str(meta.get("error") or "bun fetch failed"))
+            raise
         return _BunResponse(
             proc=proc,
             status_code=int(meta["status"]),
