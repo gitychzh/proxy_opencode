@@ -26,7 +26,7 @@ ESP32 处于路由器 AP 隔离之后，无法被外连，因此**全部连接�
 
 | 方向 | 帧 | 语义 |
 |---|---|---|
-| ESP32 → 适配器 | `HELLO <name> <lan_ip> <secret>\n` | 上线注册（v4：末段共享密钥） |
+| ESP32 → 适配器 | `HELLO esp32桶 <lan_ip> <secret> [ssid=<ssid> gw=<gw>]\n` | 上线注册（v4：第 4 段共享密钥；尾部可选附 ssid/gw 键值，适配器据此判断设备是否在期望网络） |
 | ESP32 → 适配器 | `HB\n`（每 20s） | 心跳 |
 | 适配器 → ESP32 | `PONG\n` | 心跳应答 |
 | 适配器 → ESP32 | `T <id> <host>:<port>\n` | 下发隧道任务 |
@@ -75,7 +75,7 @@ ESP32 处于路由器 AP 隔离之后，无法被外连，因此**全部连接�
 适配器对 zen-gw 暴露与 Python egress-agent 相同的 `/healthz` 形状：
 
 ```json
-{"egress": "esp32-bucket", "ready": true, "egress_ip": "1.1.1.1",
+{"egress": "esp32桶", "ready": true, "egress_ip": "1.1.1.1",
  "egress_probe_ok": true, "tunnels_active": 0, "tunnels_total": 138, "uptime_s": 3917}
 ```
 

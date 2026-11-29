@@ -5,5 +5,8 @@ firmware/include/
 firmware/lib/
 firmware/test/
 
+# real credentials — never commit (template: firmware/src/secrets.example.h)
+firmware/src/secrets.h
+
 __pycache__/
 *.pyc

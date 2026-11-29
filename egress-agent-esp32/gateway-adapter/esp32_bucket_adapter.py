@@ -11,7 +11,7 @@ import os, socket, threading, time, itertools, json, signal, select, re
 CTRL_PORT = 9999
 LISTEN_PORT = 10005
 ADMIN_PORT = 10006
-NAME = "esp32-bucket"
+NAME = "esp32桶"
 CTRL_SECRET = os.environ.get("ESP32_CTRL_SECRET", "").strip()
 START = time.time()
 
