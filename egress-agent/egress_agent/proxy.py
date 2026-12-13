@@ -33,7 +33,7 @@ import logging
 from typing import Any
 
 from .config import AgentConfig, ListenerConfig, OntConfig
-from .egress import listen_socket, local_addr_for
+from .egress import listen_socket, local_addr_for, resolve_pinned
 from .health import HealthState
 
 log = logging.getLogger("egress_agent.proxy")
@@ -235,8 +235,13 @@ class ProxyServer:
             writer.close()
             return
         try:
+            # Resolve first (unpinned) so the source pin cannot break DNS,
+            # then connect to the numeric address with the pin applied.
+            dest_host, dest_port = await asyncio.get_running_loop().run_in_executor(
+                None, resolve_pinned, host, port, self.bind_source
+            )
             up_reader, up_writer = await asyncio.open_connection(
-                host, port, local_addr=local_addr_for(self.bind_source)
+                dest_host, dest_port, local_addr=local_addr_for(self.bind_source)
             )
         except Exception as exc:
             log.warning(

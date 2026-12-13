@@ -20,13 +20,14 @@ import asyncio
 import ipaddress
 import logging
 import re
+import socket
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import aiohttp
 
-from .egress import local_addr_for
+from .egress import local_addr_for, resolve_pinned
 
 log = logging.getLogger("egress_agent.health")
 
@@ -104,11 +105,65 @@ class HealthState:
             self.egress_ip_at = None
 
 
+class _StaticResolver(aiohttp.abc.AbstractResolver):
+    """Resolver that answers from a fixed table (name -> numeric address).
+
+    Lets us pre-resolve without the source pin, then keep the original
+    hostname for Host/SNI so TLS verification is unaffected.
+    """
+
+    def __init__(self, table: dict[tuple[str, int], tuple[str, int]]) -> None:
+        self._table = table
+
+    async def resolve(self, host, port=0, family=socket.AF_INET):
+        key = (host, port)
+        if key in self._table:
+            addr, real_port = self._table[key]
+            return [{
+                "hostname": host,
+                "host": addr,
+                "port": real_port,
+                "family": socket.AF_INET,
+                "proto": 0,
+                "flags": socket.AI_NUMERICHOST,
+            }]
+        # Fallback: normal resolution (unpinned) for anything unexpected.
+        info = await asyncio.get_running_loop().run_in_executor(
+            None, socket.getaddrinfo, host, port, family, socket.SOCK_STREAM
+        )
+        return [{
+            "hostname": host, "host": i[4][0], "port": i[4][1],
+            "family": i[0], "proto": i[2], "flags": 0,
+        } for i in info]
+
+    async def close(self):
+        return None
+
+
 async def probe_egress_ip(echo_url: str, bind_source: str | None) -> str | None:
     """Current public egress IP as seen from this device, or ``None``."""
 
-    connector = aiohttp.TCPConnector(local_addr=local_addr_for(bind_source))
     timeout = aiohttp.ClientTimeout(total=PROBE_TIMEOUT_S)
+    # Resolve unpinned first: aiohttp's local_addr also pins the DNS query,
+    # and a loopback-only stub resolver (systemd-resolved 127.0.0.53)
+    # rejects pinned sources. Resolve once, then hand the numeric result to
+    # aiohttp through a static resolver so Host/SNI/cert all stay on the
+    # real name.
+    from urllib.parse import urlsplit
+    parts = urlsplit(echo_url)
+    host = parts.hostname or ""
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    try:
+        pinned = await asyncio.get_running_loop().run_in_executor(
+            None, resolve_pinned, host, port, bind_source
+        )
+    except Exception as exc:
+        log.warning("egress probe failed", extra={"error": type(exc).__name__})
+        return None
+    resolver = _StaticResolver({(host, port): pinned})
+    connector = aiohttp.TCPConnector(
+        local_addr=local_addr_for(bind_source), resolver=resolver
+    )
     try:
         async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
             async with session.get(echo_url) as resp:

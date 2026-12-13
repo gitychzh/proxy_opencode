@@ -76,11 +76,48 @@ def source_address(value: str | None) -> str | None:
 
 
 def local_addr_for(bind_source: str | None) -> tuple[str, int] | None:
-    """``local_addr`` argument for asyncio/aiohttp outbound connections."""
+    """``local_addr`` argument for asyncio/aiohttp outbound connections.
+
+    Accepts an interface name or a literal IPv4 address. aiohttp/asyncio
+    only understand an IP here, so an interface name is resolved through
+    ``SIOCGIFADDR`` first — passing the raw name yields
+    ``OSError: bind on address ('wlan0', 0): try again``.
+    """
 
     if not bind_source:
         return None
+    resolved = interface_address(bind_source)
+    if resolved:
+        return (resolved, 0)
     return (bind_source, 0)
+
+
+def resolve_pinned(host: str, port: int, bind_source: str | None,
+                   family: int = socket.AF_INET) -> tuple[str, int]:
+    """Resolve ``host`` WITHOUT the source pin, then return a connect target.
+
+    Why this exists: ``local_addr`` binds the DNS query too when the
+    resolver is reached over UDP from the same process. On hosts whose
+    resolver is systemd-resolved's stub (127.0.0.53) that stub only answers
+    queries sourced from loopback, so a source-pinned ``getaddrinfo`` fails
+    with ``gaierror``/timeout while a plain one succeeds. Resolving first
+    (unpinned) and then pinning only the TCP connect keeps DNS working and
+    still guarantees the egress leaves through the intended uplink.
+
+    Numeric hosts are returned unchanged (no resolver involved). Raises
+    ``socket.gaierror`` when resolution fails.
+    """
+
+    try:
+        ipaddress.IPv4Address(host)
+        return (host, port)
+    except ValueError:
+        pass
+    info = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+    if not info:
+        raise socket.gaierror(socket.EAI_NONAME, "no address")
+    sockaddr = info[0][4]
+    return (str(sockaddr[0]), int(sockaddr[1]))
 
 
 def listen_socket(host: str, port: int) -> socket.socket:

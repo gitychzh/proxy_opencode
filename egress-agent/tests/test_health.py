@@ -78,3 +78,40 @@ def test_note_rotation_clears_stale_ip() -> None:
     assert state.egress_ip is None
     assert state.last_rotation_ok is True
     assert state.last_rotation_at is not None
+
+
+async def test_static_resolver_answers_from_table() -> None:
+    """The probe pre-resolves unpinned and feeds the result back through a
+    static resolver, so Host/SNI/cert stay on the real hostname."""
+
+    from egress_agent.health import _StaticResolver
+
+    resolver = _StaticResolver({("myip.ipip.net", 443): ("93.184.216.34", 443)})
+    info = await resolver.resolve("myip.ipip.net", 443)
+    assert info == [{
+        "hostname": "myip.ipip.net",
+        "host": "93.184.216.34",
+        "port": 443,
+        "family": __import__("socket").AF_INET,
+        "proto": 0,
+        "flags": __import__("socket").AI_NUMERICHOST,
+    }]
+    await resolver.close()
+
+
+async def test_static_resolver_falls_back_to_getaddrinfo(monkeypatch) -> None:
+    import socket as _socket
+
+    from egress_agent.health import _StaticResolver
+
+    monkeypatch.setattr(
+        _socket, "getaddrinfo",
+        lambda host, port, family, socktype: [
+            (family, socktype, 0, "", ("198.51.100.7", port))
+        ],
+    )
+    resolver = _StaticResolver({})
+    info = await resolver.resolve("example.com", 80)
+    assert info[0]["host"] == "198.51.100.7"
+    assert info[0]["hostname"] == "example.com"
+    await resolver.close()
