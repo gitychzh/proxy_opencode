@@ -5,6 +5,72 @@
 
 ## [Unreleased]
 
+### Fixed — egress-agent 接口名 bind 解析 + 探针静态 resolver（egress-agent 0.7.0a1，2026-12-13）
+
+one6 电信桶把 `bind_source` 从写死的 IP 换成接口名 `wlan0`（跟随 DHCP 漂移）后，
+数据面和健康探针同时坏掉：
+
+- `local_addr_for()` 把接口名原样交给 aiohttp 的 `local_addr`，而 aiohttp 只接受
+  IP，每条 CONNECT 都报 `OSError: bind on address ('wlan0', 0): try again`
+  → `ClientConnectorError`。现在先经 `SIOCGIFADDR` 解析成 IP；解析不到才原样返回，
+  让调用方看到真实 bind 错误而不是被吞掉。
+- 探针的域名解析也会被 source pin 影响：systemd-resolved 的 `127.0.0.53` 桩只应答
+  回环来源的查询，带 pin 的 `getaddrinfo` 必失败。新增 `resolve_pinned()`：先不加
+  pin 解析，再把数字地址交给 TCP 连接。
+- 探针原打算「按 IP 建连 + 改写 URL」，那样 TLS 证书名不再匹配；改用
+  `TCPConnector(server_hostname=...)` 又在该 aiohttp 版本上不存在（`TypeError`），
+  直接把探针循环打死，`healthz` 恒为 `ready:false`。改为 `_StaticResolver` 把预解析
+  结果喂给 aiohttp，URL 保持原域名，Host/SNI/证书校验全部正常。
+
+实测 one6 `:10007` `healthz` `ready:true` 且 `egress_ip` 与数据面一致；egress-agent
+76 passed + ruff + mypy 全绿。
+
+### Removed — 彻底删除两层跨厂商兜底链（0.8.54，2026-11-26）
+
+owner 要求「整顿、简化逻辑」，把两套跨厂商兜底全部清除，主链失败**直接回错误给
+客户端**：
+
+- **`upstreams/failover.py` 的 `FailoverAdapter`**（进程内）：包装主链，出口级
+  故障（`ConnectionError` 或 429/5xx）时改投 `ZEN_FALLBACK_BASE_URL`（proxy_ms），
+  带熔断窗口、日预算、模型改写、事故级留痕（`PRODUCTION INCIDENT`）。整个文件删除。
+- **`edge/` 子系统**（双容器入口层）：`zen-gw-edge` 在首字节前把请求改投 proxy_ms，
+  `EDGE_FALLBACK_*`。整个目录（`app`/`config`/`policy`/`__main__`）删除。
+
+**为什么删**：两层都把逻辑搞复杂，且都把「兜底模型返回的 200」混进主链观测，无法
+归因——2026-11-23 的上下文边界实验就差点据此得出错误结论。
+
+**行为变化**：
+
+- 主链失败直接回错误给客户端（客户端自行重试或换模型）。
+- 出口池内部的多出口容错**保留**（cordon / 换 IP / 同一上游的兄弟桶重试）——那是
+  同一上游的多出口容错，不是跨厂商备份模型。
+- 池全灭时 `PoolDownError` 由 `dispatch` 翻成可重试 `503 egress_pool_down`。
+
+**清理面**：`config.py`（`zen_fallback_*` 字段 + `_api_base`）、`upstreams/__init__.py`
+（`build_adapter`）、`routes/_pipeline.py`（删 `with_fallback_note`/`fallback_log_fields`，
+加 `PoolDownError` 分支）、`routes/_render.py`（删 fallback headers/note）、三个协议
+路由、`insights/`（metrics/diagnose/render/`__init__` 去掉所有 fallback 指标与规则）、
+`logsetup.py`（删 `fallback*`/`route` 字段）、`models.py`（`/healthz` 简化）、
+`deploy/ecs/{compose.yml,env.example,README.md}`（改单容器）、脚本与测试。
+`ZEN_FALLBACK_*` / `EDGE_FALLBACK_*` 环境变量、`/healthz` 的 `fallback` 块、
+`fallback_*` JSONL 事件、`route=primary|fallback` 日志字段全部移除。
+
+### Docs — deepseek-v4.1-flash-free 真实上下文重测（2026-11-26）
+
+活体实测推翻了「200K 窗口」这个标称值，并记录了客户端真实压缩点：
+
+- 官方 opencode CLI 的自动压缩点 = **170K**（本机 `opencode.db` 里 5 次
+  `reason=auto` 压缩，压缩前 prompt 全部落在 166,976–169,962，即
+  `200,000 × 0.85`）。
+- 上游真实接受量远高于 200K，且**门不是 token 门**：中文 339,088 tok /
+  ASCII 727,378 tok 均 200，英文散文 291,836 tok 就撞顶。边界按内容体积估算，
+  完全确定性。
+- 旧的 `at most 32000 prompt tokens` 文案已不存在，现为上游原文
+  `... more tokens than this model's maximum context length allows ...`。
+
+详见 `docs/MODEL_PROFILE.md` §14。探针与数据在
+`scripts_local/ds_ctx_probe_20261126.py` / `ds_ctx_20261126_summary.json`。
+
 ### Fixed — 等响应头时被取消，bun 子进程既不 kill 也不 reap（0.8.53，2026-11-25）
 
 `BunTransport.post()` 只在等 META 行处捕获 `TimeoutError`/`OSError`。
